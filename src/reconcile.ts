@@ -21,7 +21,6 @@ import {
   isStrictlyInside,
   isWindows,
   logicalPathKey,
-  statIdentity,
   type NativeTrigger,
   type Path,
   type SchedulerTimer,
@@ -58,20 +57,6 @@ function sameMappedFileSnapshot(left: MappedFileSnapshot, right: MappedFileSnaps
     left.ctimeMs === right.ctimeMs &&
     left.ino === right.ino &&
     left.mode === right.mode
-  );
-}
-
-function hasFileChange(previous: Stats, current: Stats): boolean {
-  const before = statIdentity(previous);
-  const after = statIdentity(current);
-  const reliableInodeChanged =
-    !isWindows && before.ino !== 0 && after.ino !== 0 && before.ino !== after.ino;
-  return (
-    !current.atimeMs ||
-    current.atimeMs <= current.mtimeMs ||
-    after.mtimeMs !== before.mtimeMs ||
-    after.size !== before.size ||
-    reliableInodeChanged
   );
 }
 
@@ -496,10 +481,7 @@ export class ObservationEngine {
               : await stat(file);
           // unwatch() may have retired this file while the stat was in flight.
           if (!isActive()) return;
-          // Check that change event was not fired because of changed only accessTime.
-          if (hasFileChange(prevStats, newStats)) {
-            this.fsw.emitEvent(EV.CHANGE, file, newStats);
-          }
+          this.fsw.emitEvent(EV.CHANGE, file, newStats);
           this.fsw.tree.recordObserved(file, newStats, 'change');
           prevStats = newStats;
         } catch (error) {
@@ -512,10 +494,8 @@ export class ObservationEngine {
         }
         // add is about to be emitted if file not already tracked in parent
       } else if (parent.has(basename)) {
-        // Check that change event was not fired because of changed only accessTime.
-        if (hasFileChange(prevStats, newStats)) {
-          this.fsw.emitEvent(EV.CHANGE, file, newStats);
-        }
+        // The polling backend only publishes size, mtime, or inode changes.
+        this.fsw.emitEvent(EV.CHANGE, file, newStats);
         this.fsw.tree.recordObserved(file, newStats, 'change');
         prevStats = newStats;
       }
