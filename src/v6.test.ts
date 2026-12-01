@@ -1279,6 +1279,34 @@ export function registerV6Tests(context: TestHarness): void {
         await waitFor([spy]);
         ok(calledWith(spy, [filePath]));
       });
+
+      it('should detect a symlink retarget with equal mtime and later atime', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const firstTarget = dpath('first-target.txt');
+        const secondTarget = dpath('second-target.txt');
+        const linkPath = dpath('link.txt');
+        const temporaryLink = dpath('temporary-link.txt');
+        const timestamp = new Date(Date.now() - 60_000);
+        const laterAtime = new Date(timestamp.getTime() + 10_000);
+        await write(firstTarget, 'one');
+        await write(secondTarget, 'two');
+        await utimes(firstTarget, timestamp, timestamp);
+        await utimes(secondTarget, laterAtime, timestamp);
+        await symlink(firstTarget, linkPath);
+        const watcher = cwatch(linkPath, {
+          usePolling: true,
+          pollingInterval: 10,
+          ignoreInitial: true,
+        });
+        await waitForWatcher(watcher);
+        const spy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, spy);
+
+        await symlink(secondTarget, temporaryLink);
+        await rename(temporaryLink, linkPath);
+        await waitFor([spy]);
+        ok(calledWith(spy, [linkPath]));
+      });
     }
   });
 
