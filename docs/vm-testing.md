@@ -63,16 +63,59 @@ and runtime differences therefore remain separable without a second workflow.
 Each guest performs, in order:
 
 1. `npm ci`
-2. `npm run lint`
-3. `npm run build`
-4. `npm pack --dry-run`
-5. `npm test`
+2. `npm run build`
+3. `npm pack --dry-run`
+4. `npm test`
+5. `node benchmark/compare.test.mjs`
 6. A small backend-parity benchmark on Node 22 and 24
+7. An informational base/head scan comparison for pull requests on Node 22 and 24
 
 Building before testing is required because the tests import the generated root files,
 not TypeScript directly. The matrix is configured with `fail-fast: false`, so a Linux
 failure does not hide macOS or Windows results. A newer push for the same Git reference
 cancels its older run to keep development feedback current.
+
+## Pull request scan report
+
+The comparison builds the exact event `base.sha` and `head.sha` separately. One harness
+from the workflow checkout loads both built entry points, rather than using each revision's
+benchmark code. It prints raw JSON in the job log and a table in the job summary. It needs
+only the existing read-only workflow token; it does not post comments or use a baseline service.
+
+The workload reuses the benchmark generator: 20,000 seed files, a balanced tree, 100 files
+per leaf directory, the baseline scenario, an auxiliary ignored/nested file (not ignored in
+this scenario), and the sample directory symlink. The parent generates one tree before any
+measurement. Each revision/backend gets one fresh process. Both revisions use `atomic: false`,
+with native per-directory, native-recursive, and polling backends; polling uses a 25 ms
+interval. Other watch options keep their defaults. A native-recursive request may use the
+watcher's platform fallback. The existing correctness smoke benchmark is unchanged.
+
+- `readyMs`: elapsed milliseconds from calling `watch()` to its `ready` callback.
+- `peakRssBytes`: `process.resourceUsage().maxRSS * 1024` read in that callback, before
+  close or post-ready work. This is **process peak RSS through ready**, including Node startup,
+  module imports, and the scan. It excludes the parent's fixture generation and is neither
+  an isolated scan-allocation peak nor the old benchmark's post-GC RSS delta.
+
+The report shows exact revisions, OS/Node, workload, filesystem type, raw values, and signed
+head-minus-base differences. Missing, invalid, failed, or mismatched measurements are
+unavailable; a zero time baseline has no percentage. A child has a 30-second limit and is
+terminated on timeout before fixture cleanup. Preparation and reporting failures do not
+weaken the existing build, test, or correctness-smoke checks.
+
+**There is no performance threshold.** A slowdown does not fail the job. Filesystem caches
+are not cleared; revision order alternates between backends. One sample cannot distinguish
+a regression from runner noise or cache effects. Repeat same-revision runs and measure CI
+cost before selecting any blocking tolerance or extending the workload.
+
+For a local comparison, build both checkouts first, then run from the chosen harness checkout:
+
+```sh
+node benchmark/bench.mjs --compare /path/to/base/index.js BASE_SHA /path/to/head/index.js HEAD_SHA
+node benchmark/compare.test.mjs
+```
+
+Replace the SHA placeholders with full 40-character commit hashes matching the built files.
+An optional final file count allows a smaller smoke run; CI uses the 20,000-file default.
 
 These machines are disposable test environments, not persistent interactive desktops.
 Use the retained Actions logs and push a follow-up commit when diagnosing an OS-specific
