@@ -660,7 +660,7 @@ export async function runComparison(baseEntry, base, headEntry, head, count = '2
   } finally {
     if (directory) await rm(directory, { recursive: true, force: true });
   }
-  console.log(JSON.stringify(report, null, 2));
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) {
     await appendFile(process.env.GITHUB_STEP_SUMMARY, formatComparison(report));
   }
