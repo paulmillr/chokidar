@@ -1536,6 +1536,47 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
           process.chdir(prevCwd);
         }
       });
+      it('should ignore paths when watching a relative path without explicit cwd', async () => {
+        const testDir = dpath('ignored-dir');
+        const testFile = sp.join(testDir, 'add.txt');
+        options.ignored = 'ignored-dir';
+        await mkdir(testDir);
+        await write(testFile, 'b');
+        const prevCwd = process.cwd();
+        process.chdir(currentDir);
+        try {
+          const watcher = cwatch('.', options);
+          const spy = await aspy(watcher, EV.ALL);
+
+          await delay();
+          await write(testFile, time());
+
+          await delay(300);
+          equal(calledWith(spy, [EV.ADD_DIR, 'ignored-dir']), false);
+          equal(calledWith(spy, [EV.ADD, sp.join('ignored-dir', 'add.txt')]), false);
+          equal(calledWith(spy, [EV.CHANGE, sp.join('ignored-dir', 'add.txt')]), false);
+        } finally {
+          process.chdir(prevCwd);
+        }
+      });
+      it('should ignore directory paths specified with a trailing slash', async () => {
+        const testDir = dpath('ignored-dir');
+        const testFile = sp.join(testDir, 'add.txt');
+        options.ignored = `${testDir}${sp.sep}`;
+        await mkdir(testDir);
+        await write(testFile, 'b');
+
+        const watcher = cwatch(currentDir, options);
+        const spy = await aspy(watcher, EV.ALL);
+
+        await delay();
+        await write(testFile, time());
+
+        await delay(300);
+        equal(calledWith(spy, [EV.ADD_DIR, testDir]), false);
+        equal(calledWith(spy, [EV.ADD, testFile]), false);
+        equal(calledWith(spy, [EV.CHANGE, testFile]), false);
+      });
       it('should ignore relative paths from a symlinked working directory', async () => {
         if (isWindows) return;
         const alias = `${currentDir}-alias`;
