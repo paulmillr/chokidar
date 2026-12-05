@@ -552,12 +552,14 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
       const canonical = compileMatchers(pathMatchers);
       this.#userIgnored = (candidate, candidateStats) => {
         if (direct(candidate, candidateStats)) return true;
-        if (isWindows || pathMatchers.length === 0) return false;
+        if (pathMatchers.length === 0) return false;
 
         // macOS commonly exposes /var through the /private/var symlink. Resolve
         // the containing directory (memoized per directory) instead of the
         // path itself, so files that no longer exist still project correctly.
         const absoluteCandidate = sp.resolve(candidate);
+        if (canonical(absoluteCandidate, candidateStats)) return true;
+        if (isWindows) return false;
         let realPath: string | undefined;
         if (candidateStats?.isDirectory()) {
           realPath = this.realDirectory(absoluteCandidate);
