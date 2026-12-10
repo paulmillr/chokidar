@@ -222,11 +222,11 @@ export function compileMatchers(matchers: readonly Matcher[]): MatchFunction {
 }
 export function normalizeMatcher(matcher: Matcher, cwd: string = process.cwd()): Matcher {
   if (typeof matcher === 'string') {
-    return normalizePath(sp.isAbsolute(matcher) ? matcher : sp.join(cwd, matcher));
+    return normalizePath(sp.resolve(cwd, matcher));
   }
   if (isMatcherObject(matcher)) {
     return {
-      path: normalizePath(sp.isAbsolute(matcher.path) ? matcher.path : sp.join(cwd, matcher.path)),
+      path: normalizePath(sp.resolve(cwd, matcher.path)),
       recursive: matcher.recursive,
     };
   }
