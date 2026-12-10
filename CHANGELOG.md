@@ -1,5 +1,11 @@
 # Changelog for chokidar
 
+## 6.0.1 (2026-12-10)
+
+- Minor bugfix: Watch directory symlinks replacing tracked files
+- Minor bugfix: Arm default scheduler timers with node:timers
+- Lower required Node.js from 22.22 to 20.19
+
 ## 6.0.0 (2026-10-19)
 
 ### High-level changes
