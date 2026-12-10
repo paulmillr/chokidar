@@ -26,6 +26,7 @@ jobs:
           - name: Windows
             runner: windows-2025
         node:
+          - '20.19.0'
           - '22'
           - '24'
           - '26'

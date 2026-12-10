@@ -35,7 +35,11 @@ import {
   isWindows,
   systemScheduler,
 } from './runtime.js';
-import { backendTesting, inspectWatcher as internals } from './testing.js';
+import {
+  backendTesting,
+  inspectWatcher as internals,
+  nativeReportsWatchedDirRemoval,
+} from './testing.js';
 
 type SpyFn<TArgs extends any[] = any[], TReturn = any> = ((...args: TArgs) => TReturn) & {
   readonly called: boolean;
@@ -1284,22 +1288,25 @@ export function registerV6Tests(context: TestHarness): void {
 
   describe('native resource generations', () => {
     if (!isIBMi) {
-      it('should detect deletion of an empty directly watched native directory', async () => {
-        const watchedDir = dpath('empty-native-root');
-        await mkdir(watchedDir, { recursive: true });
-        const watcher = cwatch(watchedDir, {
-          usePolling: false,
-          backend: 'native',
-          ignoreInitial: true,
-        });
-        await waitForWatcher(watcher);
-        const unlinkDirSpy = createSpy<EmitArgs, void>();
-        watcher.on(EV.UNLINK_DIR, unlinkDirSpy);
+      (!isMacos || nativeReportsWatchedDirRemoval ? it : it.skip)(
+        'should detect deletion of an empty directly watched native directory',
+        async () => {
+          const watchedDir = dpath('empty-native-root');
+          await mkdir(watchedDir, { recursive: true });
+          const watcher = cwatch(watchedDir, {
+            usePolling: false,
+            backend: 'native',
+            ignoreInitial: true,
+          });
+          await waitForWatcher(watcher);
+          const unlinkDirSpy = createSpy<EmitArgs, void>();
+          watcher.on(EV.UNLINK_DIR, unlinkDirSpy);
 
-        await rmr(watchedDir);
-        await waitFor([[unlinkDirSpy, 1, [watchedDir]]]);
-        equal(getCallsWith(unlinkDirSpy, [watchedDir]).length, 1);
-      });
+          await rmr(watchedDir);
+          await waitFor([[unlinkDirSpy, 1, [watchedDir]]]);
+          equal(getCallsWith(unlinkDirSpy, [watchedDir]).length, 1);
+        }
+      );
 
       it('should not let stale native closers kill a successor after failure', async () => {
         await mkdir(context.currentDir, { recursive: true });
@@ -2951,37 +2958,43 @@ export function registerV6Tests(context: TestHarness): void {
       }
     });
 
-    it('should watch a deleted root directory for its return', async () => {
-      const root = dpath('returning-root');
-      await mkdir(root, { recursive: true });
-      const watcher = cwatch(root, { ignoreInitial: true, atomic: false });
-      await waitForWatcher(watcher);
-      const unlinkDirSpy = createSpy<EmitArgs, void>();
-      const addSpy = createSpy<EmitArgs, void>();
-      watcher.on(EV.UNLINK_DIR, unlinkDirSpy).on(EV.ADD, addSpy);
+    (!isMacos || nativeReportsWatchedDirRemoval ? it : it.skip)(
+      'should watch a deleted root directory for its return',
+      async () => {
+        const root = dpath('returning-root');
+        await mkdir(root, { recursive: true });
+        const watcher = cwatch(root, { ignoreInitial: true, atomic: false });
+        await waitForWatcher(watcher);
+        const unlinkDirSpy = createSpy<EmitArgs, void>();
+        const addSpy = createSpy<EmitArgs, void>();
+        watcher.on(EV.UNLINK_DIR, unlinkDirSpy).on(EV.ADD, addSpy);
 
-      await rmr(root);
-      await waitFor([[unlinkDirSpy, 1, [root]]]);
-      await mkdir(root);
-      const after = sp.join(root, 'after.txt');
-      await write(after, 'after');
-      await waitFor([[addSpy, 1, [after]]]);
-    });
+        await rmr(root);
+        await waitFor([[unlinkDirSpy, 1, [root]]]);
+        await mkdir(root);
+        const after = sp.join(root, 'after.txt');
+        await write(after, 'after');
+        await waitFor([[addSpy, 1, [after]]]);
+      }
+    );
 
-    it('should keep waiting for a missing root after its parent is replaced', async () => {
-      await mkdir(dpath('holder'), { recursive: true });
-      const missing = dpath('holder/eventually.txt');
-      const watcher = cwatch(missing, { backend: 'native', ignoreInitial: true, atomic: false });
-      await waitForWatcher(watcher);
-      const addSpy = createSpy<EmitArgs, void>();
-      watcher.on(EV.ADD, addSpy);
+    (!isWindows || nativeReportsWatchedDirRemoval ? it : it.skip)(
+      'should keep waiting for a missing root after its parent is replaced',
+      async () => {
+        await mkdir(dpath('holder'), { recursive: true });
+        const missing = dpath('holder/eventually.txt');
+        const watcher = cwatch(missing, { backend: 'native', ignoreInitial: true, atomic: false });
+        await waitForWatcher(watcher);
+        const addSpy = createSpy<EmitArgs, void>();
+        watcher.on(EV.ADD, addSpy);
 
-      await rmr(dpath('holder'));
-      await delay(200);
-      await mkdir(dpath('holder'));
-      await write(missing, 'finally');
-      await waitFor([[addSpy, 1, [missing]]]);
-    });
+        await rmr(dpath('holder'));
+        await delay(200);
+        await mkdir(dpath('holder'));
+        await write(missing, 'finally');
+        await waitFor([[addSpy, 1, [missing]]]);
+      }
+    );
 
     it('should not adopt siblings when a watched missing file flickers', async () => {
       await mkdir(context.currentDir, { recursive: true });

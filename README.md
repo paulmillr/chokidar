@@ -215,7 +215,7 @@ chokidar.watch('dir-or-file', {
 
 ## Changelog
 
-- **v6 (Oct 2026):** complete rewrite; new fs.watch(recursive) backend on macos + windows; requires Node.js 22+
+- **v6 (Oct 2026):** complete rewrite; new fs.watch(recursive) backend on macos + windows; requires Node.js 20.19+
 - **v5 (Nov 2025):** ESM-only; requires Node.js 20+
 - **v4 (Sep 2024):** remove glob support & fsevents dependency, decrease dep count from 13
   to 1; requires Node.js 14+
@@ -227,11 +227,16 @@ chokidar.watch('dir-or-file', {
 
 ### Upgrading
 
-Version 6 requires Node.js 22.22 or newer. An `FSWatcher` cannot be reopened after `.close()`
+Version 6 requires Node.js 20.19 or newer. An `FSWatcher` cannot be reopened after `.close()`
 starts; construct a new watcher instead. Polling now defaults `atomic` to `false`, while an
 explicit `atomic` value is preserved. Use `pollingInterval` and `pollingBinaryInterval` for
 polling configuration; the v5 `interval` and `binaryInterval` spellings remain as deprecated
 aliases.
+
+Before Node.js 22.12, `fs.watch` on macOS and Windows does not report removal of the watched
+directory itself (fixed in libuv 1.49). With `fs.watch`-based backends on those versions, macOS emits
+no `unlinkDir` when a directly watched directory is deleted, and on Windows a watched path whose
+parent directory is deleted and recreated may not emit `add`. Use Node.js 22.12+ to avoid this.
 
 Globs were removed in v4. To replicate them:
 

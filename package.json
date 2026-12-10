@@ -36,7 +36,7 @@
   },
   "sideEffects": false,
   "engines": {
-    "node": ">= 22.22"
+    "node": ">= 20.19.0"
   },
   "repository": {
     "type": "git",

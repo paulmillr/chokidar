@@ -23,7 +23,7 @@ import type { EmitArgs, FSWatcherEventMap } from './index.ts';
 
 import * as chokidar from './index.ts';
 import { EVENTS as EV, isIBMi, isMacos, isWindows } from './runtime.ts';
-import { inspectWatcher as internals } from './testing.ts';
+import { inspectWatcher as internals, nativeReportsWatchedDirRemoval } from './testing.ts';
 import { registerV6Tests, type TestHarness } from './v6.test.ts';
 
 type SpyFn<TArgs extends any[] = any[], TReturn = any> = ((...args: TArgs) => TReturn) & {
@@ -2380,43 +2380,46 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
     });
   });
 
-  it('should close the fs.watch handle of a deleted watched directory', async () => {
-    const id = testId.toString();
-    const watchedDir = sp.join(FIXTURES_PATH, id, 'to-delete');
-    await mkdir(watchedDir, { recursive: true });
-    await write(sp.join(watchedDir, 'a.txt'), 'a');
-    await delay();
+  (!isMacos || nativeReportsWatchedDirRemoval ? it : it.skip)(
+    'should close the fs.watch handle of a deleted watched directory',
+    async () => {
+      const id = testId.toString();
+      const watchedDir = sp.join(FIXTURES_PATH, id, 'to-delete');
+      await mkdir(watchedDir, { recursive: true });
+      await write(sp.join(watchedDir, 'a.txt'), 'a');
+      await delay();
 
-    const watcher = new chokidar.FSWatcher(options);
-    watcher.add(watchedDir);
-    WATCHERS.push(watcher);
+      const watcher = new chokidar.FSWatcher(options);
+      watcher.add(watchedDir);
+      WATCHERS.push(watcher);
 
-    await waitForWatcher(watcher);
+      await waitForWatcher(watcher);
 
-    const closers = internals(watcher).closers;
-    const dirClosers = () =>
-      [...closers.entries()]
-        .filter(([key]) => sp.resolve(key) === sp.resolve(watchedDir))
-        .flatMap(([, entries]) => entries);
-    const original = dirClosers();
+      const closers = internals(watcher).closers;
+      const dirClosers = () =>
+        [...closers.entries()]
+          .filter(([key]) => sp.resolve(key) === sp.resolve(watchedDir))
+          .flatMap(([, entries]) => entries);
+      const original = dirClosers();
 
-    // Sanity check: the watched directory has a registered fs.watch closer.
-    ok(original.length > 0, 'expected a closer to be registered for the watched directory');
+      // Sanity check: the watched directory has a registered fs.watch closer.
+      ok(original.length > 0, 'expected a closer to be registered for the watched directory');
 
-    const unlinkDirSpy = createSpy<EmitArgs, void>(function unlinkDirSpy() {});
-    watcher.on(EV.UNLINK_DIR, unlinkDirSpy);
+      const unlinkDirSpy = createSpy<EmitArgs, void>(function unlinkDirSpy() {});
+      watcher.on(EV.UNLINK_DIR, unlinkDirSpy);
 
-    await rmr(watchedDir);
-    await waitFor([[unlinkDirSpy, 1, [watchedDir]]]);
+      await rmr(watchedDir);
+      await waitFor([[unlinkDirSpy, 1, [watchedDir]]]);
 
-    // The closer must have been invoked and removed; otherwise the underlying
-    // fs.watch handle is leaked and keeps firing events on the deleted path.
-    // (The root may be re-armed with a new wait from its parent.)
-    ok(
-      !dirClosers().some((closer) => original.includes(closer)),
-      'fs.watch handle of the deleted watched directory was leaked'
-    );
-  });
+      // The closer must have been invoked and removed; otherwise the underlying
+      // fs.watch handle is leaked and keeps firing events on the deleted path.
+      // (The root may be re-armed with a new wait from its parent.)
+      ok(
+        !dirClosers().some((closer) => original.includes(closer)),
+        'fs.watch handle of the deleted watched directory was leaked'
+      );
+    }
+  );
 
   describe('close', () => {
     it('should reuse a live subscription when a directory is added repeatedly', async () => {
