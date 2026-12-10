@@ -96,6 +96,12 @@ export type WatcherInternals = {
 };
 
 /** Process-global backend fault injection, kept outside the packaged API. */
+// libuv 1.49 (Node 22.12.0) made fs.watch report removal of the watched
+// directory on macOS (fsevents) and Windows (posix delete semantics).
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+export const nativeReportsWatchedDirRemoval: boolean =
+  nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 12);
+
 export const backendTesting = {
   nativeResourceCount(): number {
     return nativeResourceCountForTests();

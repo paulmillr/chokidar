@@ -233,6 +233,11 @@ explicit `atomic` value is preserved. Use `pollingInterval` and `pollingBinaryIn
 polling configuration; the v5 `interval` and `binaryInterval` spellings remain as deprecated
 aliases.
 
+Before Node.js 22.12, `fs.watch` on macOS and Windows does not report removal of the watched
+directory itself (fixed in libuv 1.49). With `fs.watch`-based backends on those versions, macOS emits
+no `unlinkDir` when a directly watched directory is deleted, and on Windows a watched path whose
+parent directory is deleted and recreated may not emit `add`. Use Node.js 22.12+ to avoid this.
+
 Globs were removed in v4. To replicate them:
 
 ```js
