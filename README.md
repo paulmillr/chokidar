@@ -257,8 +257,13 @@ const watcher = chokidar.watch(await Array.fromAsync(glob('**/*.js')));
 
 // unwatching
 watcher.unwatch('**/*.js'); // v3
-watcher.unwatch(await Array.fromAsync(glob('**/*.js'))); // v4+
+// v4+: unwatch only the exact paths that match at the time of expansion
+watcher.unwatch(await Array.fromAsync(glob('**/*.js')));
 ```
+
+The expansion does not ignore future matches inside a directory that is still watched. To
+exclude future matches, use an `ignored` predicate when creating the watcher, or close a separate
+watcher that was created for that group of files.
 
 ## Contributing
 
