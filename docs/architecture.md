@@ -77,13 +77,16 @@ that is its refcount; publish and teardown re-check registry identity so a stale
 cannot touch a replacement generation. `raw` is emitted at publish time, once per subscriber, and
 never on replay.
 
-**Native per-directory.** One `fs.watch` per exact directory key. Files never own handles: a file
-inside a watched directory is a filtered child of that directory's subscription, an explicitly
-watched file subscribes to its parent and filters its basename, and a followed file symlink
-subscribes to the target's parent and projects the candidate back to the logical link. A runtime
-handle error retires the shared handle and notifies every subscriber, including any that attached
-while the error was being classified; each re-subscribes (at most 3 times without an intervening
-event) and reconciles its path with a nameless invalidation.
+**Native per-directory.** One `fs.watch` per exact directory key. A file inside a watched directory
+is a filtered child of that directory's subscription, an explicitly watched file subscribes to its
+parent and filters its basename, and a followed file symlink subscribes to the target's parent and
+projects the candidate back to the logical link. If that parent subscription fails with `EACCES` or
+`EPERM` while it is being opened, the file is watched directly and that handle is re-armed when the
+inode changes. Reconciliation is still the exact path: a missing path is `unlink`, and a path
+that still exists is `change`. A readable parent is unchanged, and directories do not use this
+fallback. A runtime handle error retires the shared handle and notifies every subscriber, including
+any that attached while the error was being classified; each re-subscribes (at most 3 times without
+an intervening event) and reconciles its path with a nameless invalidation.
 
 **Native recursive.** `fs.watch(root, {recursive: true})` is a subscription topology, not a second
 transition engine. Only `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` latches "unsupported" process-wide,
