@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import {
+  chmod,
   lstat,
   realpath,
   rename,
@@ -707,6 +708,34 @@ export function registerV6Tests(context: TestHarness): void {
       ok(calledWith(spy, [filePath]));
       equal(internals(watcher).pendingWrites.size, 0);
       equal(scheduler.activeCount, 0);
+    });
+
+    it('should ignore permission errors during awaitWriteFinish', async () => {
+      if (isWindows || process.getuid?.() === 0) return;
+      const directory = dpath('restricted');
+      await mkdir(directory, { recursive: true });
+      const filePath = sp.join(directory, 'pending.txt');
+      await write(filePath, 'pending');
+      const scheduler = new VirtualScheduler();
+      const watcher = new chokidar.FSWatcher(
+        { awaitWriteFinish: true, ignorePermissionErrors: true },
+        scheduler
+      );
+      WATCHERS.push(watcher);
+      internals(watcher).readyEmitted = true;
+      const errorSpy = createSpy();
+      watcher.on(EV.ERROR, errorSpy);
+
+      await internals(watcher).emitEvent(EV.ADD, filePath);
+      await chmod(directory, 0o600);
+      try {
+        scheduler.advanceBy(100);
+        await internals(watcher).drainTasks();
+        equal(errorSpy.callCount, 0);
+        equal(internals(watcher).pendingWrites.size, 0);
+      } finally {
+        await chmod(directory, 0o700);
+      }
     });
 
     it('should clean up a deleted AWF-pending add without emitting unlink', async () => {
