@@ -82,7 +82,8 @@ function getAbsolutePath(path: Path, cwd: Path) {
   if (sp.isAbsolute(path)) {
     return path;
   }
-  return sp.join(cwd, path);
+  const joined = sp.join(cwd, path);
+  return joined === `.${sp.sep}` ? '.' : joined;
 }
 
 function validatePositiveFinite(name: string, value: number): void {

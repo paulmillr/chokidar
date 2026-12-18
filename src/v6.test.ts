@@ -1496,6 +1496,74 @@ export function registerV6Tests(context: TestHarness): void {
       }
     });
 
+    it('should watch current directory spellings with trailing slashes', async () => {
+      await mkdir(dpath('sub'), { recursive: true });
+      await write(dpath('existing.txt'), 'initial');
+      const originalCwd = process.cwd();
+      const cases: Array<[string, chokidar.ChokidarOptions, string]> = [
+        ['./', { backend: 'polling', pollingInterval: 10 }, ''],
+        ['.\\', {}, ''],
+        ['../', { cwd: 'sub' }, '..'],
+      ];
+      if (!isIBMi) cases.unshift(['./', { backend: 'native' }, '']);
+      if (!isIBMi && canUseRecursiveWatch) {
+        cases.unshift(['./', { backend: 'native-recursive' }, '']);
+      }
+      process.chdir(context.currentDir);
+      try {
+        for (const [index, [target, opts, prefix]] of cases.entries()) {
+          const watcher = cwatch(target, { ...opts, ignoreInitial: true, atomic: false });
+          const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+          watcher.on(EV.ALL, allSpy);
+          try {
+            await waitForWatcher(watcher);
+            const expectedExisting = prefix ? sp.join(prefix, 'existing.txt') : 'existing.txt';
+            equal(getCallsWith(allSpy, [EV.ADD, expectedExisting]).length, 0);
+            if (opts.backend === 'native-recursive') {
+              equal(internals(watcher).recursiveRoots.size, 1);
+            }
+            const created = `created-${index}.txt`;
+            const expectedCreated = prefix ? sp.join(prefix, created) : created;
+            await write(created, 'added');
+            await waitFor([[allSpy, 1, [EV.ADD, expectedCreated]]]);
+            await write(created, 'updated-content');
+            await waitFor([[allSpy, 1, [EV.CHANGE, expectedCreated]]]);
+            await unlink(created);
+            await waitFor([[allSpy, 1, [EV.UNLINK, expectedCreated]]]);
+          } finally {
+            await watcher.close();
+          }
+        }
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+
+    it('should emit root addDir and honor dotfile ignores when watching ./', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      await write(dpath('visible.txt'), 'visible');
+      await write(dpath('.hidden'), 'hidden');
+      const originalCwd = process.cwd();
+      process.chdir(context.currentDir);
+      try {
+        const watcher = cwatch('./', { ignored: /(^|[/\\])\../, atomic: false });
+        const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+        watcher.on(EV.ALL, allSpy);
+        try {
+          await waitForWatcher(watcher);
+          equal(getCallsWith(allSpy, [EV.ADD_DIR, '.']).length, 1);
+          equal(getCallsWith(allSpy, [EV.ADD, 'visible.txt']).length, 1);
+          equal(getCallsWith(allSpy, [EV.ADD, '.hidden']).length, 0);
+          await write('later.txt', 'later');
+          await waitFor([[allSpy, 1, [EV.ADD, 'later.txt']]]);
+        } finally {
+          await watcher.close();
+        }
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+
     it('should retain backend ownership while publishing ADD', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const filePath = dpath('throttled-add.txt');
