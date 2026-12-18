@@ -4,6 +4,7 @@ import { exec as cexec } from 'node:child_process';
 import { mkdtempSync, watch as nativeWatch, rmSync } from 'node:fs';
 import {
   appendFile,
+  chmod,
   mkdir as mkd,
   readFile as read,
   realpath,
@@ -22,7 +23,7 @@ import { registerArchitectureTests } from './architecture.test.ts';
 import type { EmitArgs, FSWatcherEventMap } from './index.ts';
 
 import * as chokidar from './index.ts';
-import { EVENTS as EV, isIBMi, isMacos, isWindows } from './runtime.ts';
+import { EVENTS as EV, isIBMi, isLinux, isMacos, isWindows } from './runtime.ts';
 import { inspectWatcher as internals, nativeReportsWatchedDirRemoval } from './testing.ts';
 import { registerV6Tests, type TestHarness } from './v6.test.ts';
 
@@ -1887,6 +1888,95 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
           await waitForWatcher(watcher);
         });
       });
+    });
+    it('should emit change for a readable file in a search-only directory (#1511)', async () => {
+      // Root can open the directory despite mode 0111, so the regression would not show.
+      if (!isLinux || process.getuid?.() === 0) return true;
+      const dirPath = dpath('search-only');
+      const filePath = sp.join(dirPath, 'file.txt');
+      await mkdir(dirPath);
+      await write(filePath, 'one');
+      await chmod(dirPath, 0o111);
+      try {
+        const errorSpy = createSpy<[unknown], void>();
+        const watcher = cwatch(filePath, options).on(EV.ERROR, errorSpy);
+        const spy = await aspy(watcher, EV.CHANGE);
+        await write(filePath, 'two!');
+        await waitFor([[spy, 1, [filePath]]]);
+        ok(calledWith(spy, [filePath]));
+        equal(
+          errorSpy.calls.some((call) => {
+            const code = (call[0] as NodeJS.ErrnoException | undefined)?.code;
+            return code === 'EACCES' || code === 'EPERM';
+          }),
+          false
+        );
+      } finally {
+        await chmod(dirPath, 0o755);
+      }
+    });
+    it('should emit change after an atomic replace in a non-listable directory (#1511)', async () => {
+      // Root can open the directory despite mode 0333, so the regression would not show.
+      if (!isLinux || process.getuid?.() === 0) return true;
+      const dirPath = dpath('wx-only');
+      const filePath = sp.join(dirPath, 'file.txt');
+      const tempPath = sp.join(dirPath, 'file.txt.tmp');
+      await mkdir(dirPath);
+      await write(filePath, 'one');
+      await chmod(dirPath, 0o333);
+      try {
+        const errorSpy = createSpy<[unknown], void>();
+        const watcher = cwatch(filePath, options).on(EV.ERROR, errorSpy);
+        const spy = await aspy(watcher, EV.CHANGE);
+        await write(tempPath, 'replaced');
+        await rename(tempPath, filePath);
+        await waitFor([[spy, 1, [filePath]]]);
+        await delay(100);
+        await write(filePath, 'edited-again');
+        await waitFor([[spy, 2, [filePath]]]);
+        equal(getCallsWith(spy, [filePath]).length, 2);
+        equal(
+          errorSpy.calls.some((call) => {
+            const code = (call[0] as NodeJS.ErrnoException | undefined)?.code;
+            return code === 'EACCES' || code === 'EPERM';
+          }),
+          false
+        );
+      } finally {
+        await chmod(dirPath, 0o755);
+      }
+    });
+    it('should emit change for a followed symlink into a search-only directory (#1511)', async () => {
+      if (!isLinux || process.getuid?.() === 0) return true;
+      const watched = dpath('watched');
+      const hidden = dpath('hidden');
+      const targetPath = sp.join(hidden, 't.txt');
+      const linkPath = sp.join(watched, 'link.txt');
+      await mkdir(watched);
+      await mkdir(hidden);
+      await write(targetPath, 'one');
+      await symlink(targetPath, linkPath);
+      await chmod(hidden, 0o111);
+      try {
+        const errorSpy = createSpy<[unknown], void>();
+        const watcher = cwatch(watched, options).on(EV.ERROR, errorSpy);
+        const spy = await aspy(watcher, EV.CHANGE);
+        await write(targetPath, 'two!');
+        await waitFor([[spy, 1, [linkPath]]]);
+        await delay(100);
+        await write(targetPath, 'three!!');
+        await waitFor([[spy, 2, [linkPath]]]);
+        equal(getCallsWith(spy, [linkPath]).length, 2);
+        equal(
+          errorSpy.calls.some((call) => {
+            const code = (call[0] as NodeJS.ErrnoException | undefined)?.code;
+            return code === 'EACCES' || code === 'EPERM';
+          }),
+          false
+        );
+      } finally {
+        await chmod(hidden, 0o755);
+      }
     });
     describe('awaitWriteFinish', () => {
       beforeEach(() => {

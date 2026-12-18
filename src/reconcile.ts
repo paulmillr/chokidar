@@ -1,4 +1,4 @@
-import type { Stats } from 'node:fs';
+import { lstatSync, type Stats } from 'node:fs';
 import { realpath as fsrealpath, lstat, readlink, stat } from 'node:fs/promises';
 import * as sp from 'node:path';
 import type { EntryInfo, ReaddirpStream } from 'readdirp';
@@ -18,6 +18,7 @@ import {
   type FSWInstanceOptions,
   isMacos,
   isMissingError,
+  isPermissionError,
   isStrictlyInside,
   isWindows,
   logicalPathKey,
@@ -235,6 +236,10 @@ export class ObservationEngine {
    * Watch a followed file symlink through the target's parent directory.
    * macOS also starts a one-shot exact-target fallback: FSEvents can omit the
    * first directory callback immediately after a subscription is established.
+   * If the parent cannot be opened (EACCES/EPERM), the exact file watch is the
+   * subscription. An atomic replace swaps the inode and leaves that handle on
+   * the old one, so the handle is closed and re-armed on the new inode.
+   * Events still reconcile only that path.
    */
   subscribeMappedFile(
     logicalPath: string,
@@ -252,6 +257,9 @@ export class ObservationEngine {
     let exactActive = useExactFallback;
     let suppressDirectoryEcho = false;
     let fallbackSnapshot: MappedFileSnapshot | undefined;
+    // Inode of a permission-fallback file watch. Undefined when a parent
+    // directory subscription exists; that parent already sees a replacement.
+    let permissionFallbackInode: number | undefined;
     let directorySubscription: BackendSubscription | undefined;
     let exactSubscription: BackendSubscription | undefined;
     const isActive = () =>
@@ -298,7 +306,29 @@ export class ObservationEngine {
             depth - 1,
             EXACT_CANDIDATE
           );
-          if (source === 'exact') fallbackSnapshot = await this.mappedFileSnapshot(targetPath);
+          if (source === 'exact') {
+            const current = await this.mappedFileSnapshot(targetPath);
+            fallbackSnapshot = current;
+            // The fallback is the only subscription, and rename(2) onto this
+            // path bound the old handle to an unlinked inode.
+            if (
+              directorySubscription === undefined &&
+              permissionFallbackInode !== undefined &&
+              current !== undefined &&
+              current !== false &&
+              current.ino !== 0 &&
+              current.ino !== permissionFallbackInode &&
+              isActive()
+            ) {
+              const stale = exactSubscription;
+              exactSubscription = undefined;
+              if (stale) await stale.close();
+              if (!isActive()) return;
+              exactActive = true;
+              exactSubscription = subscribe('exact');
+              if (exactSubscription) permissionFallbackInode = current.ino;
+            }
+          }
         },
         isActive,
         false,
@@ -306,12 +336,24 @@ export class ObservationEngine {
       );
     };
     let resubscribes = 0;
+    // createFsWatchInstance reports a synchronous setup failure through errHandler.
+    // Hold a parent EACCES/EPERM until an exact-file watch can take over.
+    let capturedDirectoryPermissionError: unknown;
+    let captureDirectoryPermissionError = false;
+    let suppressExactSetupError = false;
     const handlers = (source: 'directory' | 'exact') => ({
       publish: (trigger: BackendTrigger): void => {
         if (source === 'directory') resubscribes = 0;
         publish(source, trigger);
       },
-      errHandler: this.reportError,
+      errHandler: (error: unknown): void => {
+        if (source === 'directory' && captureDirectoryPermissionError && isPermissionError(error)) {
+          capturedDirectoryPermissionError = error;
+          return;
+        }
+        if (source === 'exact' && suppressExactSetupError) return;
+        this.reportError(error);
+      },
       rawEmitter: (event: 'rename' | 'change', relativePath: string | null): void => {
         if ((source === 'directory' || exactActive) && matchesTarget(relativePath) && isActive()) {
           this.fsw.emitRaw(event, relativePath, { watchedPath: logicalPath });
@@ -340,10 +382,30 @@ export class ObservationEngine {
         this.fsw.lifecycle.abortController.signal
       );
     };
+    captureDirectoryPermissionError = true;
     directorySubscription = subscribe('directory');
+    captureDirectoryPermissionError = false;
     exactSubscription = useExactFallback ? subscribe('exact') : undefined;
+    if (!directorySubscription && capturedDirectoryPermissionError && !exactSubscription) {
+      exactActive = true;
+      suppressExactSetupError = true;
+      exactSubscription = subscribe('exact');
+      suppressExactSetupError = false;
+      if (exactSubscription) {
+        try {
+          const { ino } = lstatSync(targetPath);
+          if (ino !== 0) permissionFallbackInode = ino;
+        } catch {
+          // The file went away before the snapshot. The open handle still
+          // reports that removal; there is no replacement inode to re-arm.
+        }
+      }
+    }
     if (!exactSubscription) exactActive = false;
-    if (!directorySubscription && !exactSubscription) return;
+    if (!directorySubscription && !exactSubscription) {
+      if (capturedDirectoryPermissionError) this.reportError(capturedDirectoryPermissionError);
+      return;
+    }
     return async () => {
       if (!active) return;
       active = false;
