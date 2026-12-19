@@ -1739,6 +1739,20 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
           false
         );
       });
+      it('should report a file replaced by a directory as unlink, then addDir', async () => {
+        const spy = await aspy(cwatch(currentDir, options), EV.ALL);
+        await unlink(dpath('unlink.txt'));
+        await delay();
+        await mkdir(dpath('unlink.txt'));
+        await waitFor([
+          [spy, 1, [EV.UNLINK, dpath('unlink.txt')]],
+          [spy, 1, [EV.ADD_DIR, dpath('unlink.txt')]],
+        ]);
+        const events = spy.calls
+          .filter(([, path]) => path === dpath('unlink.txt'))
+          .map(([event]) => event);
+        deepEqual(events, [EV.UNLINK, EV.ADD_DIR]);
+      });
       it('should ignore stale tilde files', async () => {
         options.ignoreInitial = false;
         await write(dpath('old.txt~'), 'a');

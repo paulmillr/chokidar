@@ -563,6 +563,27 @@ export function registerV6Tests(context: TestHarness): void {
       equal(scheduler.activeCount, 0);
     });
 
+    it('should publish a pending atomic unlink before the addDir that replaces it', async () => {
+      const scheduler = new VirtualScheduler();
+      const watcher = new chokidar.FSWatcher({ atomic: 100 }, scheduler);
+      WATCHERS.push(watcher);
+      const spy = createSpy<FSWatcherEventMap['all'], void>();
+      watcher.on(EV.ALL, spy);
+
+      await internals(watcher).emitEvent(EV.UNLINK, 'entry');
+      await internals(watcher).emitEvent(EV.ADD_DIR, 'entry');
+      scheduler.advanceBy(200);
+
+      deepEqual(
+        spy.calls.map(([event, path]) => [event, path]),
+        [
+          [EV.UNLINK, 'entry'],
+          [EV.ADD_DIR, 'entry'],
+        ]
+      );
+      equal(scheduler.activeCount, 0);
+    });
+
     it('should unref policy timers for a non-persistent watcher', async () => {
       const scheduler = new VirtualScheduler();
       const watcher = new chokidar.FSWatcher({ atomic: 100, persistent: false }, scheduler);

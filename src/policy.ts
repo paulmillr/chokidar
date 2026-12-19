@@ -163,6 +163,13 @@ export class EventPolicy {
         event = EVENTS.CHANGE;
         scheduler.clearTimeout(pendingUnlink.timer);
         this.pendingUnlinks.delete(logicalKey);
+      } else if (event === EVENTS.ADD_DIR && pendingUnlink) {
+        // A directory replaced the file: the unlink is final, and it must be
+        // published before the `addDir` that follows it.
+        scheduler.clearTimeout(pendingUnlink.timer);
+        this.pendingUnlinks.delete(logicalKey);
+        const [pendingEvent, ...pendingArgs] = pendingUnlink.event;
+        this.context.publish(pendingEvent, pendingArgs);
       }
     }
 
