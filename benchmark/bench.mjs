@@ -4,6 +4,7 @@
 // Parent: node benchmark/bench.mjs [file-count ...]
 // Child:  node benchmark/bench.mjs --child <mode> <root> <config-json> <result-file>
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import {
   appendFile,
   mkdir,
@@ -667,7 +668,18 @@ export async function runComparison(baseEntry, base, headEntry, head, count = '2
   return report;
 }
 
-if (process.argv[1] && sp.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   if (process.argv[2] === '--compare') {
     await runComparison(...process.argv.slice(3));
   } else if (process.argv[2] === '--scan-child') {

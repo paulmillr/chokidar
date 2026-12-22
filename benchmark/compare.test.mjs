@@ -1,7 +1,7 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as sp from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -227,6 +227,34 @@ describe('revision scan comparison', () => {
       );
       equal(result.peakRssBytes, 2048 * 1024);
       equal(result.error, undefined);
+    });
+  });
+
+  it('runs when invoked through symlinked directories and script paths', async () => {
+    await withDirectory(async (directory) => {
+      const repo = sp.resolve(sp.dirname(harness), '..');
+      const linkedDir = sp.join(directory, 'linked-repo');
+      const linkedScript = sp.join(directory, 'linked.mjs');
+      await symlink(repo, linkedDir, process.platform === 'win32' ? 'junction' : 'dir');
+      try {
+        await symlink(harness, linkedScript);
+      } catch (error) {
+        if (process.platform === 'win32' && ['EPERM', 'EACCES', 'UNKNOWN'].includes(error.code)) {
+          return;
+        }
+        throw error;
+      }
+      for (const entry of [sp.join(linkedDir, 'benchmark', 'bench.mjs'), linkedScript]) {
+        let failure;
+        try {
+          await execute(process.execPath, [entry, '--child', 'bogus'], { timeout: 15_000 });
+        } catch (error) {
+          failure = error;
+        }
+        ok(failure, `${entry} should reject the unknown mode`);
+        equal(failure.code, 1);
+        match(failure.stderr, /unknown mode: bogus/);
+      }
     });
   });
 });

@@ -67,7 +67,7 @@ Each guest performs, in order:
 3. `npm pack --dry-run`
 4. `npm test`
 5. `node benchmark/compare.test.mjs`
-6. A small backend-parity benchmark on Node 22 and 24
+6. A small backend-parity benchmark on Node 20.19, 22 and 24
 7. An informational base/head scan comparison for pull requests on Node 20.19, 22 and 24
 
 Building before testing is required because the tests import the generated root files,
