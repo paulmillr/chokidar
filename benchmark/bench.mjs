@@ -4,7 +4,9 @@
 // Parent: node benchmark/bench.mjs [file-count ...]
 // Child:  node benchmark/bench.mjs --child <mode> <root> <config-json> <result-file>
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import {
+  appendFile,
   mkdir,
   mkdtemp,
   readdir,
@@ -19,7 +21,7 @@ import {
 } from 'node:fs/promises';
 import { release as osRelease, tmpdir } from 'node:os';
 import * as sp from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const CHOKIDAR = new URL('../index.js', import.meta.url).href;
@@ -482,10 +484,211 @@ async function runParent() {
   }
 }
 
-if (process.argv[2] === '--child') {
-  const [, , , mode, root, rawConfig, resultFile] = process.argv;
-  if (!MODES.includes(mode)) throw new Error(`unknown mode: ${mode}`);
-  await runChild(mode, root, rawConfig, resultFile);
-} else {
-  await runParent();
+const METRICS = ['readyMs', 'peakRssBytes'];
+const DEFINITION = 'watch-to-ready-ms/process-high-water-rss-through-ready-bytes-v1';
+
+export function compareMeasurements(base, head, expected) {
+  for (const [side, result] of Object.entries({ base, head })) {
+    if (!result || result.error) return { unavailable: `${side} measurement failed or missing` };
+    for (const [key, value] of Object.entries(expected[side])) {
+      if (JSON.stringify(result[key]) !== JSON.stringify(value)) {
+        return { unavailable: `${side} ${key} mismatch` };
+      }
+    }
+    for (const metric of METRICS) {
+      if (
+        !Number.isFinite(result[metric]) ||
+        result[metric] < 0 ||
+        (metric === 'peakRssBytes' && result[metric] === 0)
+      ) {
+        return { unavailable: `${side} invalid ${metric}` };
+      }
+    }
+  }
+  return Object.fromEntries(
+    METRICS.map((metric) => {
+      const difference = head[metric] - base[metric];
+      return [
+        metric,
+        {
+          base: base[metric],
+          head: head[metric],
+          difference,
+          percent: base[metric] === 0 ? null : (difference / base[metric]) * 100,
+        },
+      ];
+    })
+  );
+}
+
+export function formatComparison(report) {
+  const lines = [
+    '## Pull request scan comparison (report only)',
+    '',
+    `Base: ${report.base}; head: ${report.head}`,
+    `Environment: ${report.node}, ${report.platform}/${report.arch}, ${report.osRelease}`,
+    `Workload: ${JSON.stringify(report.config)}; filesystem type: ${report.filesystemType}`,
+    'Peak RSS is the process high-water mark through ready, including startup and module loading.',
+    'One sample per revision/backend; signed differences are not regression verdicts.',
+    '',
+    '| Backend | Metric | Base | Head | Head - base | Change |',
+    '| --- | --- | ---: | ---: | ---: | ---: |',
+  ];
+  if (report.unavailable)
+    lines.push('Comparison unavailable: revision preparation or fixture setup failed.');
+  for (const row of report.comparisons) {
+    if (row.unavailable) {
+      lines.push(`| ${row.mode} | Unavailable: ${row.unavailable} | — | — | — | — |`);
+      continue;
+    }
+    for (const metric of METRICS) {
+      const value = row[metric];
+      const signed = (number) => `${number >= 0 ? '+' : ''}${number.toFixed(2)}`;
+      lines.push(
+        `| ${row.mode} | ${metric} | ${value.base.toFixed(2)} | ${value.head.toFixed(2)} | ${signed(value.difference)} | ${value.percent === null ? 'N/A (zero base)' : `${signed(value.percent)}%`} |`
+      );
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+async function runScan(entry, root, rawMetadata, resultFile) {
+  const metadata = JSON.parse(rawMetadata);
+  const chokidar = await import(pathToFileURL(sp.resolve(entry)).href);
+  const options = watcherOptions(root, metadata.mode, metadata.config);
+  const started = performance.now();
+  const watcher = chokidar.watch(root, options);
+  try {
+    const measurement = await new Promise((resolve, reject) => {
+      watcher.once('error', reject);
+      watcher.once('ready', () =>
+        resolve({
+          readyMs: performance.now() - started,
+          peakRssBytes: process.resourceUsage().maxRSS * 1024,
+        })
+      );
+    });
+    await writeFile(resultFile, JSON.stringify({ ...metadata, ...measurement }));
+  } finally {
+    await watcher.close();
+  }
+}
+
+export async function measure(entry, root, metadata, resultFile, timeout = 30_000) {
+  try {
+    await execFileAsync(
+      process.execPath,
+      [
+        fileURLToPath(import.meta.url),
+        '--scan-child',
+        entry,
+        root,
+        JSON.stringify(metadata),
+        resultFile,
+      ],
+      { timeout, killSignal: 'SIGKILL' }
+    );
+    return JSON.parse(await readFile(resultFile, 'utf8'));
+  } catch (error) {
+    return { error: error.message };
+  } finally {
+    await rm(resultFile, { force: true });
+  }
+}
+
+export async function runComparison(baseEntry, base, headEntry, head, count = '20000') {
+  if (![base, head].every((sha) => /^[a-f0-9]{40}$/.test(sha))) {
+    throw new Error('comparison requires full base and head commit SHAs');
+  }
+  const fileCount = Number(count);
+  if (!Number.isSafeInteger(fileCount) || fileCount <= 0) throw new Error('invalid file count');
+  const config = {
+    fileCount,
+    filesPerDir: 100,
+    leafDirs: Math.ceil(fileCount / 100),
+    shape: 'balanced',
+    scenario: 'baseline',
+  };
+  const report = {
+    base,
+    head,
+    config,
+    node: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    osRelease: osRelease(),
+    definition: DEFINITION,
+    results: [],
+    comparisons: [],
+  };
+  let directory;
+  try {
+    if (process.env.CHOKIDAR_BENCH_PREPARED === 'false')
+      throw new Error('revision preparation failed');
+    const parent = process.env.CHOKIDAR_BENCH_TMPDIR ?? tmpdir();
+    await mkdir(parent, { recursive: true });
+    directory = await mkdtemp(sp.join(parent, 'chokidar-compare-'));
+    const root = sp.join(directory, 'tree');
+    await buildTree(root, config);
+    report.filesystemType = (await statfs(root)).type;
+    for (const [index, mode] of ALL_MODES.entries()) {
+      const common = {
+        config,
+        mode,
+        node: report.node,
+        platform: report.platform,
+        arch: report.arch,
+        definition: DEFINITION,
+      };
+      const expected = { base: { ...common, revision: base }, head: { ...common, revision: head } };
+      const results = {};
+      for (const side of index % 2 === 0 ? ['base', 'head'] : ['head', 'base']) {
+        results[side] = await measure(
+          side === 'base' ? baseEntry : headEntry,
+          root,
+          expected[side],
+          sp.join(directory, 'result.json')
+        );
+      }
+      report.results.push({ mode, ...results });
+      report.comparisons.push({
+        mode,
+        ...compareMeasurements(results.base, results.head, expected),
+      });
+    }
+  } catch (error) {
+    report.unavailable = error.message;
+  } finally {
+    if (directory) await rm(directory, { recursive: true, force: true });
+  }
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    await appendFile(process.env.GITHUB_STEP_SUMMARY, formatComparison(report));
+  }
+  return report;
+}
+
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  if (process.argv[2] === '--compare') {
+    await runComparison(...process.argv.slice(3));
+  } else if (process.argv[2] === '--scan-child') {
+    await runScan(...process.argv.slice(3));
+  } else if (process.argv[2] === '--child') {
+    const [, , , mode, root, rawConfig, resultFile] = process.argv;
+    if (!MODES.includes(mode)) throw new Error(`unknown mode: ${mode}`);
+    await runChild(mode, root, rawConfig, resultFile);
+  } else {
+    await runParent();
+  }
 }
