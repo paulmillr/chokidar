@@ -667,7 +667,7 @@ export async function runComparison(baseEntry, base, headEntry, head, count = '2
   return report;
 }
 
-if (import.meta.main) {
+if (process.argv[1] && sp.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] === '--compare') {
     await runComparison(...process.argv.slice(3));
   } else if (process.argv[2] === '--scan-child') {
