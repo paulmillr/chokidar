@@ -57,6 +57,14 @@ export class LifecycleScope {
     else this.closers.set(key, [closer]);
   }
 
+  removeCloser(key: string, closer: Closer): void {
+    const closers = this.closers.get(key);
+    if (!closers) return;
+    const index = closers.indexOf(closer);
+    if (index !== -1) closers.splice(index, 1);
+    if (closers.length === 0) this.closers.delete(key);
+  }
+
   takeClosers(key: string): Closer[] {
     const closers = this.closers.get(key) ?? [];
     this.closers.delete(key);

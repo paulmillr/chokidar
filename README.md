@@ -135,7 +135,8 @@ chokidar.watch('dir-or-file', {
 - `backend` (default: `auto`). Selects the filesystem observation backend:
   - `auto` uses native recursive watching on macOS and Windows and native per-directory
     watching elsewhere.
-  - `native` uses one `fs.watch` subscription per directory.
+  - `native` uses one `fs.watch` subscription per directory. On Linux, it also watches
+    regular files with multiple hard links directly.
   - `native-recursive` prefers `fs.watch({ recursive: true })` and falls back to per-directory
     watching where recursive watching is unavailable. A finite `depth` also uses per-directory
     watching so nothing beyond the requested tree is subscribed.
@@ -207,9 +208,11 @@ chokidar.watch('dir-or-file', {
 - **`EMFILE: too many open files`**: the process file-descriptor limit is exhausted. Watch less as
   above, raise the limit (`ulimit -n 65536`), or use `backend: 'polling'`, which holds no watch
   handles at the cost of CPU.
-- **Changes through hard links outside the watched directory**: native per-directory watching on
-  Linux can miss writes made through another name for the same file. On Windows (NTFS), both
-  `native` and `native-recursive` can miss these writes. Use
+- On Linux, native watching detects **writes through hard links outside the watched directory**
+  once Chokidar observes that the file has multiple hard links.
+  Creating a second link outside the watched tree can go unnoticed until the next scan or
+  event for the watched file. On Windows (NTFS), both `native` and `native-recursive` can
+  miss writes through other names. Use
   `backend: 'polling'` to detect changes in the watched file's size or modification time.
 - `fsevents`-related install errors (`WARN optional dep failed`, `fsevents is not a constructor`)
   are solved by upgrading to v4+.

@@ -16,6 +16,7 @@ import {
   type BackendTrigger,
   EVENTS,
   type FSWInstanceOptions,
+  isLinux,
   isMacos,
   isMissingError,
   isStrictlyInside,
@@ -25,7 +26,12 @@ import {
   type Path,
   type SchedulerTimer,
 } from './runtime.js';
-import { type DirEntry, resolveRecursiveCandidate, type WatcherContext } from './tree.js';
+import {
+  type Closer,
+  type DirEntry,
+  resolveRecursiveCandidate,
+  type WatcherContext,
+} from './tree.js';
 
 const EV = EVENTS;
 const RECURSIVE_TRIGGER_BUFFER_LIMIT = 1024;
@@ -124,6 +130,8 @@ function isBinaryPath(filePath: string) {
 export class ObservationEngine {
   fsw: WatcherContext;
   reportError: (error: unknown) => void;
+  private readonly hardLinks = new Map<string, { resource: string; close: Closer }>();
+
   constructor(fsW: WatcherContext) {
     this.fsw = fsW;
     this.reportError = (error) => fsW.handleError(error);
@@ -144,7 +152,8 @@ export class ObservationEngine {
     ) => void | Promise<void>,
     initialStats?: Stats,
     mapRelative = false,
-    queueScope: string = path
+    queueScope: string = path,
+    nativeResource?: string
   ): (() => void | Promise<void>) | undefined {
     const opts = this.fsw.options;
     const basename = sp.basename(path);
@@ -186,7 +195,7 @@ export class ObservationEngine {
     const subscribeNative = (): BackendSubscription | undefined =>
       setFsWatchListener(
         path,
-        absolutePath,
+        nativeResource ?? absolutePath,
         options,
         {
           publish: (trigger) => {
@@ -229,6 +238,58 @@ export class ObservationEngine {
       active = false;
       return subscription?.close();
     };
+  }
+
+  /**
+   * Linux reports writes through another hard link only to an inode watch.
+   * Keep the parent subscription for renames and replacements at this name.
+   */
+  private updateHardLinkWatch(file: string, stats: Stats, queueScope: string): void {
+    if (!isLinux || this.fsw.options.backendCapabilities.polling) return;
+    const needed = stats.nlink > 1 && stats.isFile();
+    if (!needed && !this.hardLinks.size) return;
+    const key = logicalPathKey(file);
+    // Other watchers can still hold the old inode while we subscribe to its replacement.
+    const resource = needed ? `${key}\0${stats.dev}:${stats.ino}` : undefined;
+    const current = this.hardLinks.get(key);
+    if (current?.resource === resource) return;
+    if (current) {
+      this.fsw.lifecycle.removeCloser(key, current.close);
+      void current.close();
+    }
+    if (!resource) return;
+
+    const direct = queueScope === file;
+    const root = direct ? sp.dirname(file) : queueScope;
+    const helper = this.fsw.createHelper(root);
+    const unsubscribe = this.subscribePath(
+      file,
+      (_path, _stats, trigger) => {
+        if (trigger.kind === 'native') {
+          // An inode callback names no child. Recheck the watched path and
+          // suppress unchanged stats (including a change in link count alone).
+          return this.reconcileNativeTrigger(
+            root,
+            helper,
+            { ...trigger, relativePath: null },
+            file,
+            0,
+            direct ? EXACT_CANDIDATE : undefined
+          );
+        }
+      },
+      stats,
+      false,
+      queueScope,
+      resource
+    );
+    if (!unsubscribe) return;
+    const close = () => {
+      this.hardLinks.delete(key);
+      return unsubscribe();
+    };
+    this.hardLinks.set(key, { resource, close });
+    this.fsw.addPathCloser(file, close);
   }
 
   /**
@@ -620,6 +681,7 @@ export class ObservationEngine {
 
       const shouldAdd = item === target || (!target && !previous.has(item));
       if (target === undefined && !stats.isSymbolicLink() && !stats.isDirectory()) {
+        this.updateHardLinkWatch(path, stats, directory);
         if (!shouldAdd) return;
         path = sp.join(dir, sp.relative(dir, path));
         const closer = this.handleFile(
@@ -628,7 +690,8 @@ export class ObservationEngine {
           initialAdd,
           !wh.recursiveRoot,
           wh.observationTrigger,
-          initialAdd && Boolean(wh.recursiveRoot)
+          initialAdd && Boolean(wh.recursiveRoot),
+          isLinux && stats.nlink > 1
         );
         if (closer) this.fsw.addPathCloser(path, closer);
         return;
@@ -765,6 +828,7 @@ export class ObservationEngine {
       }
 
       const parent = fsw.tree.getDirectory(directory);
+      this.updateHardLinkWatch(path, stats, wh.recursiveRoot ?? dir);
       if (parent.has(item)) {
         // A rescan stands in for invalidations the backend dropped, so it also
         // reports writes to files whose recorded stat fact no longer matches.
@@ -971,6 +1035,7 @@ export class ObservationEngine {
     const item = sp.basename(candidate);
     const parent = fsw.tree.getDirectory(parentPath);
     const tracked = parent.has(item);
+    if (tracked) this.updateHardLinkWatch(candidate, stats, exact ? candidate : root);
 
     if (stats.isSymbolicLink()) {
       if (!fsw.options.followSymlinks) {
@@ -1768,6 +1833,12 @@ export class ObservationEngine {
         }
         const retainsNativeFact =
           !this.fsw.options.backendCapabilities.polling && !wh.recursiveRoot && !priorWh;
+        if (!isSymbolicLink) {
+          const scope = retainsNativeFact
+            ? wh.watchPath
+            : (wh.recursiveRoot ?? sp.dirname(wh.watchPath));
+          this.updateHardLinkWatch(wh.watchPath, stats, scope);
+        }
         const fileCloser = this.handleFile(
           wh.watchPath,
           stats,

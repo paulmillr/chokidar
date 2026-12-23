@@ -53,8 +53,9 @@ test seam and is not packaged.
 
 - **Logical key** — `logicalPathKey(path)`: `path.resolve` with forward slashes, keeping the
   user's symlink spelling. Keys the tree, policy, closers, barriers, and queue.
-- **Backend resource key** — lexical `path.resolve`. Exact matches share one OS handle; nested
-  roots and symlink aliases do not. Poll resources are additionally keyed by `Scheduler`.
+- **Backend resource key** — lexical `path.resolve`. Exact matches share one OS handle. Linux
+  hard link watches also include the device and inode so a replacement can be watched while
+  other subscribers still hold the old inode. Poll resources are additionally keyed by `Scheduler`.
 - **Presentation path** — produced only at emit time (Windows normalization, optional `cwd`
   relativization). Never a map key.
 
@@ -77,7 +78,7 @@ that is its refcount; publish and teardown re-check registry identity so a stale
 cannot touch a replacement generation. `raw` is emitted at publish time, once per subscriber, and
 never on replay.
 
-**Native per-directory.** One `fs.watch` per exact directory key. Files never own handles: a file
+**Native per-directory.** One `fs.watch` per exact directory key. A file
 inside a watched directory is a filtered child of that directory's subscription, an explicitly
 watched file subscribes to its parent and filters its basename, and a followed file symlink
 subscribes to the target's parent and projects the candidate back to the logical link. A runtime
@@ -104,6 +105,10 @@ timers use the injected `Scheduler`. The two time domains are never compared.
 
 ### Platform quirks
 
+- **Linux** keeps an additional inode watch for each regular file observed with `nlink > 1`.
+  A write through a different hard link can bypass the watched parent directory. Both handles
+  feed the same reconciliation queue. The inode watch is released when the observed link count
+  falls to one or the watched path is retired.
 - **Windows**: native handles are opened on the realpath spelling (Node 24 compares callback paths
   against it) and absolute callback names are projected back to relative; keys stay lexical.
   `EPERM` on a deleted watched directory becomes one final `rename` invalidation before the
