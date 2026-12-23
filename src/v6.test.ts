@@ -13,7 +13,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import {
+  appendFile,
   chmod,
+  link,
   lstat,
   realpath,
   rename,
@@ -32,6 +34,7 @@ import {
   EVENTS as EV,
   type EventName,
   isIBMi,
+  isLinux,
   isMacos,
   isWindows,
   systemScheduler,
@@ -1316,6 +1319,109 @@ export function registerV6Tests(context: TestHarness): void {
   });
 
   describe('native resource generations', () => {
+    if (isLinux) {
+      for (const target of ['directory', 'file']) {
+        it(`should detect external hard link writes when watching a ${target}`, async () => {
+          const root = dpath('watched');
+          const file = sp.join(root, 'linked.txt');
+          const outside = dpath('outside.txt');
+          await mkdir(root);
+          await write(file, 'initial');
+          await link(file, outside);
+          await write(sp.join(root, 'ordinary.txt'), 'ordinary');
+
+          const before = backendTesting.nativeResourceCount();
+          const watcher = cwatch(target === 'directory' ? root : file, {
+            backend: 'native',
+            atomic: false,
+          });
+          await waitForWatcher(watcher);
+          const changes = createSpy<EmitArgs, void>();
+          watcher.on(EV.CHANGE, changes);
+          await appendFile(outside, ' external');
+          await waitFor([[changes, 1, [file]]]);
+          equal(changes.calls[0][1]?.size, 'initial external'.length);
+          equal(backendTesting.nativeResourceCount() - before, 2);
+
+          // A write via the watched name reaches both the directory and the inode.
+          await appendFile(file, ' local');
+          await waitFor([[changes, 2, [file]]]);
+          await delay(100);
+          equal(changes.callCount, 2);
+          await watcher.close();
+          equal(backendTesting.nativeResourceCount(), before);
+        });
+      }
+
+      it('should release hard link watches on unlink and unwatch', async () => {
+        const root = dpath('watched');
+        const file = sp.join(root, 'linked.txt');
+        const outside = dpath('outside.txt');
+        await mkdir(root);
+        await write(outside, 'initial');
+        await write(sp.join(root, 'ordinary.txt'), 'ordinary');
+        const before = backendTesting.nativeResourceCount();
+        const watcher = cwatch(root, { backend: 'native', atomic: false });
+        await waitForWatcher(watcher);
+        equal(backendTesting.nativeResourceCount() - before, 1);
+        const adds = createSpy<EmitArgs, void>();
+        const unlinks = createSpy<EmitArgs, void>();
+        watcher.on(EV.ADD, adds).on(EV.UNLINK, unlinks);
+        await link(outside, file);
+        await waitFor([[adds, 1, [file]]]);
+        equal(backendTesting.nativeResourceCount() - before, 2);
+        await unlink(file);
+        await waitFor([[unlinks, 1, [file]]]);
+        equal(backendTesting.nativeResourceCount() - before, 1);
+        await link(outside, file);
+        await waitFor([[adds, 2, [file]]]);
+        equal(backendTesting.nativeResourceCount() - before, 2);
+        watcher.unwatch(file);
+        equal(backendTesting.nativeResourceCount() - before, 1);
+      });
+
+      it('should follow a replacement hard link and retire its watch when the link count drops', async () => {
+        const root = dpath('watched');
+        const file = sp.join(root, 'linked.txt');
+        const outside = dpath('outside.txt');
+        const replacement = dpath('replacement.txt');
+        await mkdir(root);
+        await write(file, 'initial');
+        await write(outside, 'new');
+        await link(outside, replacement);
+        const before = backendTesting.nativeResourceCount();
+        const watcher = cwatch(root, { backend: 'native' });
+        const direct = cwatch(file, { backend: 'native' });
+        await Promise.all([waitForWatcher(watcher), waitForWatcher(direct)]);
+        equal(backendTesting.nativeResourceCount() - before, 1);
+        const changes = createSpy<EmitArgs, void>();
+        const directChanges = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, changes);
+        direct.on(EV.CHANGE, directChanges);
+        // Creating a name outside the tree is invisible until the next observation.
+        await link(file, dpath('original.txt'));
+        await appendFile(file, ' local');
+        await waitFor([changes, directChanges]);
+        equal(backendTesting.nativeResourceCount() - before, 2);
+        await rename(replacement, file);
+        await waitFor([
+          [changes, 2, [file]],
+          [directChanges, 2, [file]],
+        ]);
+        await appendFile(outside, ' content');
+        await waitFor([
+          [changes, 3, [file]],
+          [directChanges, 3, [file]],
+        ]);
+        await unlink(outside);
+        await delay(100);
+        await Promise.all([internals(watcher).drainTasks(), internals(direct).drainTasks()]);
+        equal(backendTesting.nativeResourceCount() - before, 1);
+        equal(changes.callCount, 3);
+        equal(directChanges.callCount, 3);
+      });
+    }
+
     if (!isIBMi) {
       (!isMacos || nativeReportsWatchedDirRemoval ? it : it.skip)(
         'should detect deletion of an empty directly watched native directory',
