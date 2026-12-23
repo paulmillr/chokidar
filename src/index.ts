@@ -160,6 +160,8 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
   }
 
   #ignoredPaths: Set<Matcher>;
+  #unwatchExclusions: Map<string, Set<string>>;
+  #unwatchExclusionMatchers: Map<string, MatchFunction>;
   #pendingAdds: Map<string, symbol>;
   #pathMutation: number;
   #pathBarriers: Map<string, number>;
@@ -181,6 +183,8 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     }
 
     this.#ignoredPaths = new Set<Matcher>();
+    this.#unwatchExclusions = new Map();
+    this.#unwatchExclusionMatchers = new Map();
     this.streams = new Set();
 
     this.#pendingAdds = new Map();
@@ -283,6 +287,13 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
 
   private addIgnoredPath(matcher: Matcher): void {
     matcher = this.ignoredMatcher(matcher);
+    if (isMatcherObject(matcher) && matcher.recursive) {
+      // Re-unwatching a directory drops any paths re-added below it.
+      const exclusionMatcher = this.#unwatchExclusionMatchers.get(matcher.path);
+      if (exclusionMatcher) this.#ignoredPaths.delete(exclusionMatcher);
+      this.#unwatchExclusionMatchers.delete(matcher.path);
+      this.#unwatchExclusions.delete(matcher.path);
+    }
     if (isMatcherObject(matcher)) {
       // return early if we already have a deeply equal matcher object
       for (const ignored of this.#ignoredPaths) {
@@ -306,6 +317,10 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
 
     // now find any matcher objects with the matcher as path
     if (typeof matcher === 'string') {
+      const exclusionMatcher = this.#unwatchExclusionMatchers.get(matcher);
+      if (exclusionMatcher) this.#ignoredPaths.delete(exclusionMatcher);
+      this.#unwatchExclusionMatchers.delete(matcher);
+      this.#unwatchExclusions.delete(matcher);
       for (const ignored of this.#ignoredPaths) {
         // TODO (43081j): make this more efficient.
         // probably just make a `this._ignoredDirectories` or some
@@ -314,6 +329,43 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
           this.#ignoredPaths.delete(ignored);
         }
       }
+    }
+    this.#unwatchIgnored = undefined;
+  }
+
+  /**
+   * An explicitly re-added path below an unwatched directory is watched
+   * again, while the rest of that directory stays ignored. The recursive
+   * matcher for the directory becomes a function matcher that skips the
+   * re-added paths; other matchers (e.g. a later unwatch of the re-added
+   * path itself) still apply on top of it.
+   */
+  private excludeFromUnwatch(path: Path): void {
+    const key = logicalPathKey(path);
+    for (const [directory, exclusions] of this.#unwatchExclusions) {
+      if (isStrictlyInside(directory, key)) exclusions.add(key);
+    }
+    for (const ignored of [...this.#ignoredPaths]) {
+      if (!isMatcherObject(ignored) || !ignored.recursive) continue;
+      const directory = ignored.path;
+      if (!isStrictlyInside(directory, key)) continue;
+      this.#ignoredPaths.delete(ignored);
+      // The exact matcher for the directory itself would still block
+      // traversal to the re-added path; the function matcher below
+      // covers the directory and everything in it except the exclusions.
+      this.#ignoredPaths.delete(directory);
+      const exclusions = new Set([key]);
+      this.#unwatchExclusions.set(directory, exclusions);
+      const matcher: MatchFunction = (candidate) =>
+        (candidate === directory || isStrictlyInside(directory, candidate)) &&
+        // Neither the re-added paths nor their ancestors (which must stay
+        // traversable to reach them) count as ignored.
+        ![...exclusions].some(
+          (exclusion) =>
+            isSameOrInside(exclusion, candidate) || isStrictlyInside(candidate, exclusion)
+        );
+      this.#unwatchExclusionMatchers.set(directory, matcher);
+      this.#ignoredPaths.add(matcher);
     }
     this.#unwatchIgnored = undefined;
   }
@@ -333,6 +385,20 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
 
   private invalidatePath(path: Path): void {
     this.#pathBarriers.set(logicalPathKey(path), ++this.#pathMutation);
+  }
+
+  /**
+   * Explicitly adding a path below an unwatched directory supersedes that
+   * directory's unwatch barrier; siblings below it stay ignored via the
+   * exclusion matcher, so their stale events are still filtered. The
+   * barrier on the added path itself stays, so an in-flight scan from
+   * before the unwatch cannot register a duplicate subscription.
+   */
+  private clearPathBarriers(path: Path): void {
+    const key = logicalPathKey(path);
+    for (const barrier of [...this.#pathBarriers.keys()]) {
+      if (isStrictlyInside(barrier, key)) this.#pathBarriers.delete(barrier);
+    }
   }
 
   /** @internal */
@@ -383,6 +449,8 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     }
 
     paths.forEach((path) => {
+      this.excludeFromUnwatch(path);
+      this.clearPathBarriers(path);
       this.removeIgnoredPath(path);
       this.addRootAncestors(path);
     });
@@ -459,6 +527,8 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     this.streams.forEach((stream) => stream.destroy());
     this.#userIgnored = undefined;
     this.#unwatchIgnored = undefined;
+    this.#unwatchExclusions.clear();
+    this.#unwatchExclusionMatchers.clear();
     this.readyEmitted = false;
     this.tree.dispose();
     this.#pathBarriers.clear();

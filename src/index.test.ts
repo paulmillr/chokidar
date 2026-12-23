@@ -2149,6 +2149,27 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
       await waitFor([spy]);
       ok(calledWith(spy, [EV.CHANGE, dpath('change.txt')]));
     });
+    it('should watch a path re-added below an unwatched directory', async () => {
+      const addFile = dpath('subdir/add.txt');
+      const siblingFile = dpath('subdir/sibling.txt');
+      await write(addFile, time());
+      await write(siblingFile, time());
+      const watcher = cwatch(currentDir, options);
+      const spy = await aspy(watcher, EV.ALL);
+
+      watcher.unwatch(dpath('subdir'));
+      await delay();
+      watcher.add(addFile);
+      await delay(100);
+
+      await write(addFile, `${time()} longer`);
+      await write(siblingFile, `${time()} longer`);
+      await waitFor([[spy, 1, [EV.CHANGE, addFile]]]);
+
+      await delay(300);
+      equal(calledWith(spy, [EV.CHANGE, siblingFile]), false);
+      equal(calledWith(spy, [EV.ADD, siblingFile]), false);
+    });
     it('should unwatch paths that are relative to options.cwd', async () => {
       options.cwd = currentDir;
       const watcher = cwatch('.', options);
