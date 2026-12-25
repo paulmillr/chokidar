@@ -243,6 +243,8 @@ export class WatchHelper {
   watchPath: string;
   followSymlinks: boolean;
   recursiveRoot?: string;
+  /** Set when a directory is observed only for a directly watched symlink inside it. */
+  linkParent?: boolean;
   recursiveDisabled?: boolean;
   observationTrigger?: NativeTrigger;
   realpathAncestry: Set<string>;
