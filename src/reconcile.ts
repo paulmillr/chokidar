@@ -1526,6 +1526,9 @@ export class ObservationEngine {
               onRootMissing: rewatchTarget,
             });
           }
+          // The parent is listed only when it reports its own removal, under its own
+          // name; any other name is a sibling of the link.
+          if (wh.linkParent && sp.basename(candidate) !== sp.basename(sp.resolve(dir))) return;
         }
         return observeDirectory(dir, currentStats, trigger);
       };
@@ -1625,6 +1628,7 @@ export class ObservationEngine {
     const parentStats = await stat(parent);
     const parentHelper = this.fsw.createHelper(parent);
     parentHelper.pathGeneration = wh.pathGeneration;
+    parentHelper.linkParent = true;
     return this.handleDirectory(
       parent,
       parentStats,

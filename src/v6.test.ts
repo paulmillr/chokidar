@@ -3045,6 +3045,39 @@ export function registerV6Tests(context: TestHarness): void {
       );
     });
 
+    it('should not rescan the parent of a watched symlink for its siblings', async () => {
+      const release = dpath('releases/1');
+      mkdirSync(release, { recursive: true });
+      await write(sp.join(release, 'app.txt'), 'app');
+      const links = [
+        [dpath('current-dir'), release, 'dir'],
+        [dpath('current-file'), sp.join(release, 'app.txt'), 'file'],
+      ] as const;
+      for (const [link, target, type] of links) {
+        await symlink(target, link, type);
+        const watcher = cwatch(link, { backend: 'native', ignoreInitial: true, atomic: false });
+        await waitForWatcher(watcher);
+        const state = internals(watcher);
+        const originalRead = state.handler.readDirectory.bind(state.handler);
+        const reads: string[] = [];
+        state.handler.readDirectory = (...args) => {
+          reads.push(sp.resolve(args[0]));
+          return originalRead(...args);
+        };
+        const changeSpy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, changeSpy);
+
+        await write(dpath(`sibling-of-${type}.txt`), 'sibling');
+        await delay(300);
+        await state.drainTasks();
+        equal(reads.filter((path) => path === sp.resolve(context.currentDir)).length, 0);
+
+        await write(sp.join(release, 'app.txt'), `changed through ${type}`);
+        await waitFor([[changeSpy, 1]]);
+        await watcher.close();
+      }
+    });
+
     it('should watch a parent added after a missing child', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const watcher = cwatch(dpath('not-yet.txt'), {
