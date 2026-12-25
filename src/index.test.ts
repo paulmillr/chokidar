@@ -4,6 +4,7 @@ import { exec as cexec } from 'node:child_process';
 import { mkdtempSync, watch as nativeWatch, rmSync } from 'node:fs';
 import {
   appendFile,
+  chmod,
   mkdir as mkd,
   readFile as read,
   realpath,
@@ -1219,6 +1220,42 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
       await write(dpath('change.txt'), time());
       await waitFor([[spy, 1, [linkedFilePath]]]);
       ok(calledWith(spy, [linkedFilePath]));
+    });
+    it('should follow a symlinked dir after it is retargeted', async () => {
+      options.ignoreInitial = true;
+      // Two quick retargets would otherwise coalesce unlink and add into change.
+      options.atomic = false;
+      const watcher = cwatch(linkedDir, options);
+      const spy = await aspy(watcher, EV.ALL);
+      const retarget = async (target: string) => {
+        await symlink(target, `${linkedDir}-next`);
+        await rename(`${linkedDir}-next`, linkedDir);
+      };
+
+      await retarget(dpath('subdir'));
+      await waitFor([[spy, 1, [EV.ADD, sp.join(linkedDir, 'add.txt')]]]);
+      await write(dpath('subdir/add.txt'), time());
+      await waitFor([[spy, 1, [EV.CHANGE, sp.join(linkedDir, 'add.txt')]]]);
+
+      await retarget(currentDir);
+      await waitFor([[spy, 1, [EV.ADD, sp.join(linkedDir, 'change.txt')]]]);
+    });
+    it('should watch a symlinked dir whose parent cannot be listed', async () => {
+      if (process.getuid?.() === 0) return;
+      const parent = dpath('search-only');
+      const link = sp.join(parent, 'link');
+      await mkdir(parent);
+      await symlink(dpath('subdir'), link);
+      await chmod(parent, 0o311);
+      try {
+        const watcher = cwatch(link, options);
+        // aspy rejects if the watcher emits an error before it is ready.
+        const spy = await aspy(watcher, EV.CHANGE);
+        await write(dpath('subdir/add.txt'), time());
+        await waitFor([[spy, 1, [sp.join(link, 'add.txt')]]]);
+      } finally {
+        await chmod(parent, 0o755);
+      }
     });
     it('should follow newly created symlinks', async () => {
       options.ignoreInitial = true;
