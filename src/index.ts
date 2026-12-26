@@ -644,6 +644,9 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     const entry = this.tree.peekDirectory(directory);
     if (!entry?.remove(item)) return;
     const path = entry.path;
+    // Report the removal the way the directory was watched, not as resolved.
+    // `.` and `..` have no name of their own, so those keep the resolved path.
+    const shown = sp.basename(entry.spelled) === sp.basename(path) ? entry.spelled : path;
     const generation = this.lifecycle.generation;
     this.lifecycle.track(
       (async () => {
@@ -652,7 +655,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
         } catch (error) {
           // Only a missing directory is gone; an unreadable one still exists.
           if (isMissingError(error) && this.lifecycle.isActive(generation)) {
-            this.removePath(sp.dirname(path), sp.basename(path));
+            this.removePath(sp.dirname(shown), sp.basename(shown));
           }
         }
       })()
