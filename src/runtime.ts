@@ -158,7 +158,6 @@ export function normalizePath(path: Path): Path {
 export type StatIdentity = {
   size: number;
   mtimeMs: number;
-  ctimeMs: number;
   ino: number;
   mode: number;
 };
@@ -175,7 +174,6 @@ export function statIdentity(stats: Stats): StatIdentity {
   return {
     size: Number(big.size),
     mtimeMs: toMs(big.mtimeNs),
-    ctimeMs: toMs(big.ctimeNs),
     ino: Number(big.ino),
     mode: Number(big.mode),
   };

@@ -65,7 +65,6 @@ function sameChangeStats(left: Stats | undefined, right: Stats | undefined): boo
   return (
     a.size === b.size &&
     a.mtimeMs === b.mtimeMs &&
-    a.ctimeMs === b.ctimeMs &&
     a.ino === b.ino &&
     a.mode === b.mode
   );

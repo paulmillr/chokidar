@@ -488,7 +488,6 @@ export class ObservationEngine {
             !at ||
             at <= mt ||
             mt !== prevStats.mtimeMs ||
-            newStats.ctimeMs !== prevStats.ctimeMs ||
             newStats.mode !== prevStats.mode
           ) {
             this.fsw.emitEvent(EV.CHANGE, file, newStats);
@@ -512,7 +511,6 @@ export class ObservationEngine {
           !at ||
           at <= mt ||
           mt !== prevStats.mtimeMs ||
-          newStats.ctimeMs !== prevStats.ctimeMs ||
           newStats.mode !== prevStats.mode
         ) {
           this.fsw.emitEvent(EV.CHANGE, file, newStats);

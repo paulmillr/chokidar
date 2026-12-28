@@ -576,7 +576,6 @@ function observationsDiffer(previous: PollObservation, current: PollObservation)
   return (
     prev.size !== curr.size ||
     prev.mtimeMs !== curr.mtimeMs ||
-    prev.ctimeMs !== curr.ctimeMs ||
     prev.mode !== curr.mode ||
     reliableInodeChanged
   );

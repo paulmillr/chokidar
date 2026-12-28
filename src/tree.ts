@@ -185,7 +185,6 @@ const RECURSIVE_WRITE_BURST_WINDOW = 10;
 export type ObservedPathFact = {
   size: number;
   mtimeMs: number;
-  ctimeMs: number;
   ino: number;
   mode: number;
   kind: 'file' | 'directory' | 'symlink' | 'other';
@@ -199,7 +198,6 @@ export type ObservedPathFact = {
 const INITIAL_OBSERVATION_FACT: ObservedPathFact = Object.freeze({
   size: 0,
   mtimeMs: 0,
-  ctimeMs: 0,
   ino: 0,
   mode: 0,
   kind: 'other',
@@ -221,7 +219,6 @@ function sameStatFact(fact: ObservedPathFact | undefined, stats: Stats): boolean
   return (
     fact?.size === current.size &&
     fact.mtimeMs === current.mtimeMs &&
-    fact.ctimeMs === current.ctimeMs &&
     fact.ino === current.ino &&
     fact.mode === current.mode &&
     fact.kind === statKind(stats)
@@ -315,11 +312,10 @@ export class TreeState {
   ): void {
     if (!this.observesNative()) return;
     if (!trigger && !initialRecursive && !retainWithoutTrigger) return;
-    const { size, mtimeMs, ctimeMs, ino, mode } = statIdentity(stats);
+    const { size, mtimeMs, ino, mode } = statIdentity(stats);
     this.observed.set(logicalPathKey(path), {
       size,
       mtimeMs,
-      ctimeMs,
       ino,
       mode,
       kind: statKind(stats),
