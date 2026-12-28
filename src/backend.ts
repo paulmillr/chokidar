@@ -22,6 +22,7 @@ import {
   type PollObservation,
   type PollTrigger,
   type Scheduler,
+  statIdentity,
   type SchedulerTimer,
   type WatchHandlers,
 } from './runtime.js';
@@ -568,10 +569,16 @@ function observationsDiffer(previous: PollObservation, current: PollObservation)
   const currentMissing = isMissingObservation(current);
   if (previousMissing || currentMissing) return previousMissing !== currentMissing;
 
+  const prev = statIdentity(previous);
+  const curr = statIdentity(current);
   const reliableInodeChanged =
-    !isWindows && previous.ino !== 0 && current.ino !== 0 && previous.ino !== current.ino;
+    !isWindows && prev.ino !== 0 && curr.ino !== 0 && prev.ino !== curr.ino;
   return (
-    previous.size !== current.size || previous.mtimeMs !== current.mtimeMs || reliableInodeChanged
+    prev.size !== curr.size ||
+    prev.mtimeMs !== curr.mtimeMs ||
+    prev.ctimeMs !== curr.ctimeMs ||
+    prev.mode !== curr.mode ||
+    reliableInodeChanged
   );
 }
 

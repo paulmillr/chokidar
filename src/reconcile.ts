@@ -484,7 +484,13 @@ export class ObservationEngine {
           // Check that change event was not fired because of changed only accessTime.
           const at = newStats.atimeMs;
           const mt = newStats.mtimeMs;
-          if (!at || at <= mt || mt !== prevStats.mtimeMs) {
+          if (
+            !at ||
+            at <= mt ||
+            mt !== prevStats.mtimeMs ||
+            newStats.ctimeMs !== prevStats.ctimeMs ||
+            newStats.mode !== prevStats.mode
+          ) {
             this.fsw.emitEvent(EV.CHANGE, file, newStats);
           }
           this.fsw.tree.recordObserved(file, newStats, 'change');
@@ -502,7 +508,13 @@ export class ObservationEngine {
         // Check that change event was not fired because of changed only accessTime.
         const at = newStats.atimeMs;
         const mt = newStats.mtimeMs;
-        if (!at || at <= mt || mt !== prevStats.mtimeMs) {
+        if (
+          !at ||
+          at <= mt ||
+          mt !== prevStats.mtimeMs ||
+          newStats.ctimeMs !== prevStats.ctimeMs ||
+          newStats.mode !== prevStats.mode
+        ) {
           this.fsw.emitEvent(EV.CHANGE, file, newStats);
         }
         this.fsw.tree.recordObserved(file, newStats, 'change');
