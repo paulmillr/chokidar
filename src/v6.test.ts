@@ -413,6 +413,74 @@ export function registerV6Tests(context: TestHarness): void {
   });
 
   describe('platform regressions', () => {
+    for (const usePolling of [false, true]) {
+      for (const direct of [false, true]) {
+        it(`should follow a file that becomes a directory (polling: ${usePolling}, direct: ${direct})`, async () => {
+          const root = sp.join(context.currentDir, 'file-to-directory');
+          const item = sp.join(root, 'item');
+          const child = sp.join(item, 'child.txt');
+          await mkdir(root, { recursive: true });
+          await write(item, 'file');
+          const watcher = cwatch(direct ? item : root, {
+            usePolling,
+            pollingInterval: 10,
+            atomic: true,
+            ignoreInitial: true,
+          });
+          await waitForWatcher(watcher);
+          const events: string[] = [];
+          watcher.on(EV.ALL, (event, path) => events.push(`${event}:${sp.relative(root, path)}`));
+          const added = createSpy<EmitArgs, void>();
+          const changed = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, added).on(EV.CHANGE, changed);
+          await delay(100);
+
+          unlinkSync(item);
+          mkdirSync(item);
+          writeFileSync(child, 'one');
+          await waitFor([added]);
+          await delay(200);
+          ok(calledWith(added, [child]));
+          ok(events.includes('unlink:item'));
+          ok(events.indexOf('unlink:item') < events.indexOf('addDir:item'));
+
+          changed.reset();
+          await write(child, 'one and two');
+          await waitFor([changed]);
+          ok(calledWith(changed, [child]));
+        });
+      }
+    }
+
+    if (!isWindows) {
+      it('should not loop when an unfollowed link to a directory replaces a polled file', async () => {
+        const root = sp.join(context.currentDir, 'file-to-link');
+        const target = sp.join(context.currentDir, 'file-to-link-target');
+        const item = sp.join(root, 'item');
+        await mkdir(root, { recursive: true });
+        await mkdir(target, { recursive: true });
+        await write(item, 'file');
+        const watcher = cwatch(item, {
+          usePolling: true,
+          pollingInterval: 10,
+          followSymlinks: false,
+          ignoreInitial: true,
+        });
+        await waitForWatcher(watcher);
+        const events: string[] = [];
+        watcher.on(EV.ALL, (event) => events.push(event));
+
+        unlinkSync(item);
+        await symlink(target, item);
+        await delay(500);
+        ok(events.length > 0);
+        ok(events.every((event) => event === EV.CHANGE));
+        const settled = events.length;
+        await delay(500);
+        equal(events.length, settled);
+      });
+    }
+
     it('should allow renaming a watched directory containing a subdirectory (#1380)', async () => {
       const source = dpath('nested-rename');
       const child = sp.join(source, 'subfolder', 'file.txt');

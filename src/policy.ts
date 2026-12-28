@@ -140,6 +140,14 @@ export class EventPolicy {
     }
 
     if (options.atomic) {
+      // A directory cannot be an atomic rewrite of the removed file: report the removal first.
+      const replaced = event === EVENTS.ADD_DIR ? this.pendingUnlinks.get(logicalKey) : undefined;
+      if (replaced) {
+        scheduler.clearTimeout(replaced.timer);
+        this.pendingUnlinks.delete(logicalKey);
+        const [replacedEvent, ...replacedArgs] = replaced.event;
+        this.context.publish(replacedEvent, replacedArgs);
+      }
       if (event === EVENTS.UNLINK) {
         const existing = this.pendingUnlinks.get(logicalKey);
         if (existing) scheduler.clearTimeout(existing.timer);
