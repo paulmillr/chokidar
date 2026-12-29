@@ -467,7 +467,9 @@ export class ObservationEngine {
     watchResource = true,
     trigger?: NativeTrigger,
     initialRecursive = false,
-    retainObservation = false
+    retainObservation = false,
+    priorWh?: WatchHelper,
+    depth = 0
   ): (() => void | Promise<void>) | undefined {
     if (this.fsw.closed) {
       return;
@@ -506,7 +508,9 @@ export class ObservationEngine {
           // A followed symlink inside a watched directory whose external target becomes
           // a directory leaves the watched parent's mtime unchanged; re-add it directly.
           if (wasSymlink && !isRoot && isActive()) {
-            await this.addPathOnce(file, false, undefined, 0);
+            const linkHelper = priorWh?.fork(file);
+            if (linkHelper) linkHelper.observationTrigger = undefined;
+            await this.addPathOnce(file, false, linkHelper, depth);
           }
         }
         return true;
@@ -520,7 +524,12 @@ export class ObservationEngine {
                 ? await lstat(file)
                 : await stat(file);
             // unwatch() may have retired this file while the stat was in flight.
-            if (!isActive() || (await replacedByDirectory(newStats)) || !isActive()) return;
+            if (!isActive()) return;
+            if (this.fsw.isIgnored(file)) {
+              this.fsw.removePath(dirname, basename);
+              return;
+            }
+            if ((await replacedByDirectory(newStats)) || !isActive()) return;
             this.fsw.emitEvent(EV.CHANGE, file, newStats);
             this.fsw.tree.recordObserved(file, newStats, 'change');
             prevStats = newStats;
@@ -533,7 +542,12 @@ export class ObservationEngine {
             }
           }
           // add is about to be emitted if file not already tracked in parent
-        } else if (parent.has(basename) && !(await replacedByDirectory(newStats))) {
+        } else if (parent.has(basename)) {
+          if (this.fsw.isIgnored(file)) {
+            this.fsw.removePath(dirname, basename);
+            return;
+          }
+          if (await replacedByDirectory(newStats)) return;
           // The polling backend only publishes size, mtime, mode, or inode changes.
           this.fsw.emitEvent(EV.CHANGE, file, newStats);
           this.fsw.tree.recordObserved(file, newStats, 'change');
@@ -546,8 +560,14 @@ export class ObservationEngine {
     this.fsw.tree.recordObserved(file, stats, 'add', trigger, initialRecursive, retainObservation);
 
     // emit an add event if we're supposed to
-    if (!(initialAdd && this.fsw.options.ignoreInitial) && !this.fsw.isIgnored(file, stats)) {
-      this.fsw.emitEvent(EV.ADD, file, stats);
+    if (!(initialAdd && this.fsw.options.ignoreInitial)) {
+      const ignored =
+        this.fsw.isIgnored(file, stats) ||
+        (this.fsw.options.followSymlinks &&
+          this.fsw.tree.symlinkPaths.size > 0 &&
+          this.fsw.tree.symlinkPaths.has(logicalPathKey(file)) &&
+          this.fsw.isIgnored(file));
+      if (!ignored) this.fsw.emitEvent(EV.ADD, file, stats);
     }
 
     return closer;
@@ -629,6 +649,7 @@ export class ObservationEngine {
     if (!this.isHelperActive(wh, directory)) return;
     // Normalize the directory name on Windows
     directory = sp.join(directory, '');
+    if (!initialAdd) this.fsw.invalidateDirectoryCache(directory);
 
     const directoryKey = logicalPathKey(directory);
     const previous = this.fsw.tree.getDirectory(wh.watchPath);
@@ -669,7 +690,10 @@ export class ObservationEngine {
           initialAdd,
           !wh.recursiveRoot,
           wh.observationTrigger,
-          initialAdd && Boolean(wh.recursiveRoot)
+          initialAdd && Boolean(wh.recursiveRoot),
+          false,
+          wh,
+          depth + 1
         );
         if (closer) this.fsw.addPathCloser(path, closer);
         return;
@@ -773,6 +797,7 @@ export class ObservationEngine {
     rescan?: RecursiveRescan
   ): Promise<void> | undefined {
     if (!this.isHelperActive(wh, dir)) return;
+    if (!initialAdd) this.fsw.invalidateDirectoryCache(dir);
     const fsw = this.fsw;
     const maxDepth = fsw.options.depth;
     const remainingDepth = maxDepth === undefined ? undefined : maxDepth - baseDepth;
@@ -1464,6 +1489,7 @@ export class ObservationEngine {
     wh: WatchHelper
   ): Promise<(() => void | Promise<void>) | undefined> {
     if (!this.isHelperActive(wh, dir)) return;
+    if (!initialAdd) this.fsw.invalidateDirectoryCache(dir);
     if (target) {
       this.fsw.tree.getDirectory(dir);
     } else {
@@ -1795,6 +1821,7 @@ export class ObservationEngine {
       if (!this.isHelperActive(wh)) {
         return 'complete';
       }
+      this.fsw.invalidateDirectoryCache(wh.watchPath, true);
       if (this.fsw.isIgnored(wh.watchPath, linkStats)) {
         return 'complete';
       }
@@ -1803,6 +1830,9 @@ export class ObservationEngine {
       const isSymbolicLink = linkStats.isSymbolicLink();
       const stats = isSymbolicLink && follow ? await stat(wh.watchPath) : linkStats;
       const followedTarget = isSymbolicLink && follow ? await fsrealpath(path) : undefined;
+      if (followedTarget !== undefined && this.fsw.isIgnored(wh.watchPath, linkStats)) {
+        return 'complete';
+      }
       let closer;
       if (stats.isDirectory()) {
         const absPath = logicalPathKey(path);
@@ -1875,7 +1905,9 @@ export class ObservationEngine {
           !wh.recursiveRoot,
           wh.observationTrigger,
           initialAdd && Boolean(wh.recursiveRoot),
-          retainsNativeFact
+          retainsNativeFact,
+          wh,
+          depth
         );
         this.fsw.tree.symlinkPaths.set(logicalPathKey(path), linkTarget);
         if (wh.recursiveRoot) {
@@ -1911,7 +1943,9 @@ export class ObservationEngine {
           !wh.recursiveRoot,
           wh.observationTrigger,
           initialAdd && Boolean(wh.recursiveRoot),
-          retainsNativeFact
+          retainsNativeFact,
+          wh,
+          depth
         );
         const targetPath = followedTarget ?? (retainsNativeFact ? wh.watchPath : undefined);
         // fs.watch cannot open sockets, FIFOs or devices on macOS (UNKNOWN), so

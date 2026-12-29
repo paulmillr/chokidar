@@ -475,6 +475,137 @@ export function registerV6Tests(context: TestHarness): void {
       }
       equal(internals(trailingSlashWatcher).isIgnored(dpath('secret-sibling')), false);
     });
+
+    it('should not bypass ignored paths via stale missing-directory cache when a symlink is created', async () => {
+      const secretDir = dpath('missing-cache-secret');
+      const secretFile = sp.join(secretDir, 'key.txt');
+      const publicDir = dpath('missing-cache-public');
+      const dirLink = sp.join(publicDir, 'link');
+      const linkedFile = sp.join(dirLink, 'key.txt');
+      await mkdir(secretDir, { recursive: true });
+      await mkdir(publicDir, { recursive: true });
+      await write(secretFile, 'secret');
+
+      // Direct isIgnored check: query while link does not exist, then create symlink and pass file stats.
+      const fileIgnoreWatcher = new chokidar.FSWatcher({ ignored: secretFile });
+      WATCHERS.push(fileIgnoreWatcher);
+      equal(internals(fileIgnoreWatcher).isIgnored(linkedFile), false);
+      await symlink(secretDir, dirLink, isWindows ? 'junction' : 'dir');
+      equal(internals(fileIgnoreWatcher).isIgnored(linkedFile, await lstat(linkedFile)), true);
+
+      // Live watcher: watch a missing path whose ancestor becomes a symlink to an ignored directory.
+      const liveLink = sp.join(publicDir, 'live-link');
+      const liveTarget = sp.join(liveLink, 'key.txt');
+      const liveWatcher = cwatch(liveTarget, { ignored: secretDir, ignoreInitial: true });
+      const events: Array<[EventName, string]> = [];
+      liveWatcher.on(EV.ALL, (event, path) => events.push([event, path]));
+      await waitForWatcher(liveWatcher);
+
+      await symlink(secretDir, liveLink, isWindows ? 'junction' : 'dir');
+      await delay(250);
+      equal(
+        events.some(([event, path]) => event === EV.ADD && path === liveTarget),
+        false
+      );
+      equal(
+        events.some(([event]) => event === EV.ADD),
+        false
+      );
+    });
+
+    it('should invalidate cached directory realpaths when a chained symlink is retargeted', async () => {
+      const safeDir = dpath('chain-safe');
+      const secretDir = dpath('chain-secret');
+      const externalDir = dpath('chain-external');
+      const publicDir = dpath('chain-public');
+      const safeFile = sp.join(safeDir, 'key.txt');
+      const secretFile = sp.join(secretDir, 'key.txt');
+      const externalPtr = sp.join(externalDir, 'ptr');
+      const publicLink = sp.join(publicDir, 'link');
+      const linkedFile = sp.join(publicLink, 'key.txt');
+      await mkdir(safeDir, { recursive: true });
+      await mkdir(secretDir, { recursive: true });
+      await mkdir(externalDir, { recursive: true });
+      await mkdir(publicDir, { recursive: true });
+      await write(safeFile, 'safe');
+      await write(secretFile, 'secret-payload');
+      await symlink(safeDir, externalPtr, isWindows ? 'junction' : 'dir');
+      await symlink(externalPtr, publicLink, isWindows ? 'junction' : 'dir');
+
+      const watcher = cwatch(publicDir, {
+        usePolling: true,
+        pollingInterval: 20,
+        ignored: secretFile,
+      });
+      const events: Array<[EventName, string]> = [];
+      watcher.on(EV.ALL, (event, path) => events.push([event, path]));
+      await waitForWatcher(watcher);
+      ok(events.some(([event, path]) => event === EV.ADD && path === linkedFile));
+
+      events.length = 0;
+      await rmr(externalPtr);
+      await symlink(secretDir, externalPtr, isWindows ? 'junction' : 'dir');
+      await write(sp.join(secretDir, 'other.txt'), 'trigger-dir-mtime');
+      await delay(300);
+
+      // Rescan must re-resolve publicLink -> externalPtr -> secretDir and drop the now-ignored file.
+      equal(internals(watcher).isIgnored(linkedFile, await lstat(linkedFile)), true);
+      equal(
+        events.some(([event, path]) => event === EV.CHANGE && path === linkedFile),
+        false
+      );
+      ok(
+        events.some(
+          ([event, path]) => event === EV.ADD && path === sp.join(publicLink, 'other.txt')
+        )
+      );
+    });
+
+    if (!isWindows) {
+      it('should stop polling a followed file symlink once retargeted to an ignored file', async () => {
+        const safeDir = dpath('poll-link-safe');
+        const secretDir = dpath('poll-link-secret');
+        const safeFile = sp.join(safeDir, 'ok.txt');
+        const secretFile = sp.join(secretDir, 'key.txt');
+        const fileLink = dpath('poll-file-link');
+        await mkdir(safeDir, { recursive: true });
+        await mkdir(secretDir, { recursive: true });
+        await write(safeFile, 'ok');
+        await write(secretFile, 'secret-initial');
+        await symlink(safeFile, fileLink);
+
+        const watcher = cwatch(fileLink, {
+          usePolling: true,
+          pollingInterval: 20,
+          ignored: secretDir,
+          ignoreInitial: true,
+        });
+        const changed = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, changed);
+        await waitForWatcher(watcher);
+
+        // Retarget the symlink to an ignored file and modify the ignored file.
+        const tempLink = dpath('poll-file-link-tmp');
+        await symlink(secretFile, tempLink);
+        await rename(tempLink, fileLink);
+        await delay(150);
+        await write(secretFile, 'secret-updated-longer');
+        await delay(250);
+
+        equal(changed.called, false);
+        equal(internals(watcher).closers.has(logicalPathKey(fileLink)), false);
+
+        // Also ensure handleFile does not emit add for a followed symlink when passed target stat().
+        const addWatcher = new chokidar.FSWatcher({ ignored: secretDir });
+        WATCHERS.push(addWatcher);
+        const added = createSpy<EmitArgs, void>();
+        addWatcher.on(EV.ADD, added);
+        internals(addWatcher).symlinkPaths.set(logicalPathKey(fileLink), secretFile);
+        internals(addWatcher).handler.handleFile(fileLink, await lstat(secretFile), false, false);
+        await internals(addWatcher).drainTasks();
+        equal(added.called, false);
+      });
+    }
   });
 
   describe('platform regressions', () => {
@@ -560,6 +691,77 @@ export function registerV6Tests(context: TestHarness): void {
     });
 
     if (!isWindows) {
+      it('should preserve depth and symlink ancestry when a polled symlink target becomes a directory', async () => {
+        const root = sp.join(context.currentDir, 'symlink-replaced-bounds');
+        const sub = sp.join(root, 'sub');
+        const ext = sp.join(context.currentDir, 'symlink-replaced-ext');
+        const extTarget = sp.join(ext, 'target');
+        const link = sp.join(sub, 'link');
+        await mkdir(sub, { recursive: true });
+        await mkdir(ext, { recursive: true });
+        await write(extTarget, 'file');
+        await symlink(extTarget, link);
+
+        // Depth limit check: depth: 1 allows watching root (0) and sub (1) and seeing link (2),
+        // so when link becomes a directory at depth 2, its children must not be descended into.
+        const depthWatcher = cwatch(root, {
+          usePolling: true,
+          pollingInterval: 20,
+          depth: 1,
+          ignoreInitial: true,
+        });
+        const depthEvents: Array<[EventName, string]> = [];
+        depthWatcher.on(EV.ALL, (event, path) => depthEvents.push([event, path]));
+        await waitForWatcher(depthWatcher);
+
+        unlinkSync(extTarget);
+        mkdirSync(extTarget);
+        writeFileSync(sp.join(extTarget, 'too-deep.txt'), 'deep');
+        await delay(300);
+
+        ok(depthEvents.some(([event, path]) => event === EV.ADD_DIR && path === link));
+        equal(
+          depthEvents.some(
+            ([event, path]) => event === EV.ADD && path === sp.join(link, 'too-deep.txt')
+          ),
+          false
+        );
+
+        // Ancestor cycle check: replacing the external file target with a symlink to root
+        // must not re-traverse root's contents beneath link.
+        const cycleRoot = sp.join(context.currentDir, 'symlink-replaced-cycle');
+        const cycleExt = sp.join(context.currentDir, 'symlink-replaced-cycle-ext');
+        const cycleTarget = sp.join(cycleExt, 'target');
+        const cycleLink = sp.join(cycleRoot, 'link');
+        const siblingFile = sp.join(cycleRoot, 'sibling.txt');
+        await mkdir(cycleRoot, { recursive: true });
+        await mkdir(cycleExt, { recursive: true });
+        await write(siblingFile, 'sibling');
+        await write(cycleTarget, 'file');
+        await symlink(cycleTarget, cycleLink);
+
+        const cycleWatcher = cwatch(cycleRoot, {
+          usePolling: true,
+          pollingInterval: 20,
+          ignoreInitial: true,
+        });
+        const cycleEvents: Array<[EventName, string]> = [];
+        cycleWatcher.on(EV.ALL, (event, path) => cycleEvents.push([event, path]));
+        await waitForWatcher(cycleWatcher);
+
+        unlinkSync(cycleTarget);
+        await symlink(cycleRoot, cycleTarget);
+        await delay(300);
+
+        ok(cycleEvents.some(([event, path]) => event === EV.ADD_DIR && path === cycleLink));
+        equal(
+          cycleEvents.some(
+            ([event, path]) => event === EV.ADD && path === sp.join(cycleLink, 'sibling.txt')
+          ),
+          false
+        );
+      });
+
       it('should not loop when an unfollowed link to a directory replaces a polled file', async () => {
         const root = sp.join(context.currentDir, 'file-to-link');
         const target = sp.join(context.currentDir, 'file-to-link-target');

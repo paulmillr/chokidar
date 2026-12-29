@@ -447,6 +447,7 @@ export interface WatcherContext {
   emitEvent(event: EventName, path: Path, stats?: Stats): Promise<void>;
   createHelper(path: Path): WatchHelper;
   handleError(error: unknown): void;
+  invalidateDirectoryCache(path: Path, missingOnly?: boolean): void;
   isIgnored(path: Path, stats?: Stats): boolean;
   isPathGenerationActive(path: Path, generation: number): boolean;
   isRoot(path: Path): boolean;

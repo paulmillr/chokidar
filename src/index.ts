@@ -652,19 +652,35 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
             base = sp.basename(absoluteCandidate);
           }
           const dirKey = !isWindows && !dir.includes('\\') ? dir : logicalPathKey(dir);
+          const realDir = this.realDirectory(dir, false);
+          if (realDir === undefined) {
+            const fallbackDir = resolveCanonicalPath(dir);
+            if (
+              recursiveCheck !== undefined &&
+              (recursiveCheck(dir) ||
+                (fallbackDir !== undefined && fallbackDir !== dir && recursiveCheck(fallbackDir)))
+            ) {
+              return true;
+            }
+            if (fallbackDir === undefined || fallbackDir === dir) return false;
+            const realFile = sp.join(fallbackDir, base);
+            return exactPaths.has(
+              isWindows || realFile.includes('\\') ? normalizePath(realFile) : realFile
+            );
+          }
           let dirIgnored = this.#dirIgnored.get(dirKey);
-          const realDir = this.realDirectory(dir, true);
           if (dirIgnored === undefined) {
             dirIgnored =
               recursiveCheck !== undefined &&
-              (recursiveCheck(dir) ||
-                (realDir !== undefined && realDir !== dir && recursiveCheck(realDir)));
+              (recursiveCheck(dir) || (realDir !== dir && recursiveCheck(realDir)));
             this.#dirIgnored.set(dirKey, dirIgnored);
           }
           if (dirIgnored) return true;
-          if (realDir === undefined || realDir === dir) return false;
+          if (realDir === dir) return false;
           const realFile = sp.join(realDir, base);
-          return exactPaths.has(isWindows ? normalizePath(realFile) : realFile);
+          return exactPaths.has(
+            isWindows || realFile.includes('\\') ? normalizePath(realFile) : realFile
+          );
         }
 
         if (canonical(normalizedCandidate, candidateStats)) return true;
@@ -757,7 +773,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     try {
       const realPath = realpathSync.native(resolvedDirectory);
       this.#realDirs.set(key, realPath);
-      this.#missingRealDirs.delete(key);
+      if (this.#missingRealDirs.delete(key)) this.#dirIgnored.delete(key);
       return realPath;
     } catch (error) {
       if (allowMissingCache && isMissingError(error)) {
@@ -766,6 +782,61 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
         return fallback;
       }
     }
+  }
+
+  private clearDirectoryCache(logicalKey: string, recursive: boolean, missingOnly = false): void {
+    if (missingOnly) {
+      if (this.#missingRealDirs.size === 0) return;
+      if (this.#missingRealDirs.delete(logicalKey) || recursive) {
+        const prefix = logicalKey.endsWith('/') ? logicalKey : `${logicalKey}/`;
+        for (const key of this.#missingRealDirs.keys()) {
+          if (key.startsWith(prefix)) this.#missingRealDirs.delete(key);
+        }
+        this.#dirIgnored.delete(logicalKey);
+        for (const key of this.#dirIgnored.keys()) {
+          if (key.startsWith(prefix)) this.#dirIgnored.delete(key);
+        }
+      }
+      return;
+    }
+    if (
+      this.#realDirs.size === 0 &&
+      this.#missingRealDirs.size === 0 &&
+      this.#dirIgnored.size === 0
+    ) {
+      return;
+    }
+    if (
+      this.#realDirs.delete(logicalKey) ||
+      this.#missingRealDirs.delete(logicalKey) ||
+      this.#dirIgnored.delete(logicalKey) ||
+      recursive
+    ) {
+      const prefix = logicalKey.endsWith('/') ? logicalKey : `${logicalKey}/`;
+      for (const key of this.#realDirs.keys()) {
+        if (key.startsWith(prefix)) this.#realDirs.delete(key);
+      }
+      for (const key of this.#missingRealDirs.keys()) {
+        if (key.startsWith(prefix)) this.#missingRealDirs.delete(key);
+      }
+      for (const key of this.#dirIgnored.keys()) {
+        if (key.startsWith(prefix)) this.#dirIgnored.delete(key);
+      }
+    }
+  }
+
+  /** @internal */
+  public invalidateDirectoryCache(path: Path, missingOnly = false): void {
+    if (
+      missingOnly
+        ? this.#missingRealDirs.size === 0
+        : this.#realDirs.size === 0 &&
+          this.#missingRealDirs.size === 0 &&
+          this.#dirIgnored.size === 0
+    ) {
+      return;
+    }
+    this.clearDirectoryCache(logicalPathKey(path), !missingOnly, missingOnly);
   }
 
   /** @internal */
@@ -905,23 +976,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     // Resolutions at or below a closed directory may be stale. Only directories
     // are cached, so file closes stay O(1). Deleting the current key while
     // iterating a Map is safe.
-    if (
-      this.#realDirs.delete(logicalKey) ||
-      this.#missingRealDirs.delete(logicalKey) ||
-      this.#dirIgnored.delete(logicalKey) ||
-      recursive
-    ) {
-      const prefix = logicalKey.endsWith('/') ? logicalKey : `${logicalKey}/`;
-      for (const key of this.#realDirs.keys()) {
-        if (key.startsWith(prefix)) this.#realDirs.delete(key);
-      }
-      for (const key of this.#missingRealDirs.keys()) {
-        if (key.startsWith(prefix)) this.#missingRealDirs.delete(key);
-      }
-      for (const key of this.#dirIgnored.keys()) {
-        if (key.startsWith(prefix)) this.#dirIgnored.delete(key);
-      }
-    }
+    this.clearDirectoryCache(logicalKey, recursive);
     if (recursive) {
       for (const [key, entry] of this.tree.watched) {
         if (!contains(key)) continue;
