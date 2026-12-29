@@ -469,40 +469,68 @@ export class ObservationEngine {
 
     // if the file is already being watched, do nothing
     if (parent.has(basename)) return;
-    const pathGeneration = this.fsw.capturePathGeneration();
-    const isActive = () => this.fsw.isPathGenerationActive(file, pathGeneration);
+    // kick off the watcher
+    const watchesFile = watchResource && this.fsw.options.backendCapabilities.polling;
+    let closer: (() => void | Promise<void>) | undefined;
+    if (watchesFile) {
+      const pathGeneration = this.fsw.capturePathGeneration();
+      const isActive = () => this.fsw.isPathGenerationActive(file, pathGeneration);
+      // A polled file whose path now holds a directory is gone, not changed. Its watched
+      // parent or the wait for a requested root then adds the directory.
+      const replacedByDirectory = async (current: Stats): Promise<boolean> => {
+        if (!current.isDirectory()) return false;
+        // The poll follows links. An unfollowed link to a directory is still a file here.
+        if (!this.fsw.options.followSymlinks) {
+          try {
+            if ((await lstat(file)).isSymbolicLink()) return false;
+          } catch (error) {
+            if (!isMissingError(error)) this.reportError(error);
+            return true; // the next poll reports the removal
+          }
+        }
+        if (isActive() && !this.fsw.tree.watched.has(logicalPathKey(file))) {
+          const wasSymlink = this.fsw.tree.symlinkPaths.has(logicalPathKey(file));
+          const isRoot = this.fsw.isRoot(file);
+          this.fsw.removePath(dirname, basename);
+          // A followed symlink inside a watched directory whose external target becomes
+          // a directory leaves the watched parent's mtime unchanged; re-add it directly.
+          if (wasSymlink && !isRoot && isActive()) {
+            await this.addPathOnce(file, false, undefined, 0);
+          }
+        }
+        return true;
+      };
 
-    const listener = async (_path: Path, newStats?: Stats) => {
-      if (!newStats || newStats.mtimeMs === 0) {
-        try {
-          const newStats =
-            prevStats.isSymbolicLink() && !this.fsw.options.followSymlinks
-              ? await lstat(file)
-              : await stat(file);
-          // unwatch() may have retired this file while the stat was in flight.
-          if (!isActive()) return;
+      const listener = async (_path: Path, newStats?: Stats) => {
+        if (!newStats || newStats.mtimeMs === 0) {
+          try {
+            const newStats =
+              prevStats.isSymbolicLink() && !this.fsw.options.followSymlinks
+                ? await lstat(file)
+                : await stat(file);
+            // unwatch() may have retired this file while the stat was in flight.
+            if (!isActive() || (await replacedByDirectory(newStats)) || !isActive()) return;
+            this.fsw.emitEvent(EV.CHANGE, file, newStats);
+            this.fsw.tree.recordObserved(file, newStats, 'change');
+            prevStats = newStats;
+          } catch (error) {
+            if (!isActive()) return;
+            if (isMissingError(error)) {
+              this.fsw.removePath(dirname, basename);
+            } else {
+              this.reportError(error);
+            }
+          }
+          // add is about to be emitted if file not already tracked in parent
+        } else if (parent.has(basename) && !(await replacedByDirectory(newStats))) {
+          // The polling backend only publishes size, mtime, mode, or inode changes.
           this.fsw.emitEvent(EV.CHANGE, file, newStats);
           this.fsw.tree.recordObserved(file, newStats, 'change');
           prevStats = newStats;
-        } catch (error) {
-          if (!isActive()) return;
-          if (isMissingError(error)) {
-            this.fsw.removePath(dirname, basename);
-          } else {
-            this.reportError(error);
-          }
         }
-        // add is about to be emitted if file not already tracked in parent
-      } else if (parent.has(basename)) {
-        // The polling backend only publishes size, mtime, or inode changes.
-        this.fsw.emitEvent(EV.CHANGE, file, newStats);
-        this.fsw.tree.recordObserved(file, newStats, 'change');
-        prevStats = newStats;
-      }
-    };
-    // kick off the watcher
-    const watchesFile = watchResource && this.fsw.options.backendCapabilities.polling;
-    const closer = watchesFile ? this.subscribePath(file, listener, stats) : undefined;
+      };
+      closer = this.subscribePath(file, listener, stats);
+    }
     parent.add(basename);
     this.fsw.tree.recordObserved(file, stats, 'add', trigger, initialRecursive, retainObservation);
 
@@ -611,7 +639,16 @@ export class ObservationEngine {
 
       // Keep siblings in the snapshot without adopting them in a targeted scan.
       if (target !== undefined && item !== target) return;
-      const shouldAdd = target !== undefined || !previous.has(item);
+      // The parent can be scanned before the replaced file's own poll: drop the file
+      // first, so the directory now at its path is added.
+      const replacedFile =
+        this.fsw.options.backendCapabilities.polling &&
+        target === undefined &&
+        stats.isDirectory() &&
+        previous.has(item) &&
+        !this.fsw.tree.watched.has(logicalPathKey(path));
+      if (replacedFile) this.fsw.removePath(directory, item);
+      const shouldAdd = replacedFile || target !== undefined || !previous.has(item);
       if (target === undefined && !stats.isSymbolicLink() && !stats.isDirectory()) {
         if (!shouldAdd) return;
         path = sp.join(dir, sp.relative(dir, path));
@@ -973,7 +1010,30 @@ export class ObservationEngine {
 
     const parentPath = sp.dirname(candidate);
     const item = sp.basename(candidate);
-    const parent = fsw.tree.getDirectory(parentPath);
+    let parent = fsw.tree.peekDirectory(parentPath);
+    if (!parent) {
+      if (parentPath !== root) {
+        // A recursive watch can report a descendant first while an ancestor directory
+        // is still tracked as the file it replaced. Walk up to that tracked ancestor
+        // and replace it, which scans its subtree too.
+        let ancestor = parentPath;
+        while (ancestor !== root) {
+          const ancestorParent = sp.dirname(ancestor);
+          if (ancestorParent === ancestor) break;
+          const ancestorParentEntry = fsw.tree.peekDirectory(ancestorParent);
+          if (ancestorParentEntry?.has(sp.basename(ancestor))) {
+            if (!fsw.tree.symlinkPaths.has(logicalPathKey(ancestor))) {
+              await this.reconcileNativeTrigger(root, rootHelper, trigger, ancestor, baseDepth);
+              return;
+            }
+            break;
+          }
+          if (ancestorParentEntry) break;
+          ancestor = ancestorParent;
+        }
+      }
+      parent = fsw.tree.getDirectory(parentPath);
+    }
     const tracked = parent.has(item);
 
     if (stats.isSymbolicLink()) {
@@ -1056,13 +1116,18 @@ export class ObservationEngine {
         }
         return;
       }
+      const wasFile = tracked && !fsw.tree.watched.has(logicalPathKey(candidate));
       if (!tracked) {
         await this.addPathOnce(candidate, false, directoryHelper, depth);
-      } else if (fsw.tree.replacedSinceObserved(candidate, stats)) {
-        // Deleted and recreated before this callback ran: an inode-bound
-        // handle still watches the old directory, so replace the whole entry.
-        fsw.removePath(parentPath, item, true);
-        await this.addPathOnce(candidate, false, directoryHelper, depth);
+      } else if (wasFile || fsw.tree.replacedSinceObserved(candidate, stats)) {
+        // A file became a directory, or the directory was deleted and recreated before
+        // this callback ran (an inode-bound handle still watches the old one): replace
+        // the whole entry. removePath already re-arms a directly watched root.
+        const isRoot = fsw.isRoot(candidate);
+        fsw.removePath(parentPath, item, !wasFile);
+        if (!isRoot && this.isHelperActive(rootHelper, candidate)) {
+          await this.addPathOnce(candidate, false, directoryHelper, depth);
+        }
       } else if (maxDepth === undefined || depth <= maxDepth) {
         await this.readDirectory(candidate, false, directoryHelper, undefined, candidate, depth);
       }

@@ -690,6 +690,11 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
   }
 
   /** @internal */
+  public isRoot(path: Path): boolean {
+    return this.#roots.has(logicalPathKey(path));
+  }
+
+  /** @internal */
   public isUnwatched(path: Path): boolean {
     if (this.#ignoredPaths.size === 0) return false;
     if (!this.#unwatchIgnored) {

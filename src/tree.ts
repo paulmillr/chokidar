@@ -449,6 +449,7 @@ export interface WatcherContext {
   handleError(error: unknown): void;
   isIgnored(path: Path, stats?: Stats): boolean;
   isPathGenerationActive(path: Path, generation: number): boolean;
+  isRoot(path: Path): boolean;
   isUnwatched(path: Path): boolean;
   createScanStream(root: Path, options?: Partial<ReaddirpOptions>): ReaddirpStream | undefined;
   removePath(directory: string, item: string, isDirectory?: boolean): void;
