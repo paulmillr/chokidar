@@ -609,7 +609,9 @@ export class ObservationEngine {
       if (!this.isHelperActive(wh, path)) return;
       current.add(item);
 
-      const shouldAdd = item === target || (!target && !previous.has(item));
+      // Keep siblings in the snapshot without adopting them in a targeted scan.
+      if (target !== undefined && item !== target) return;
+      const shouldAdd = target !== undefined || !previous.has(item);
       if (target === undefined && !stats.isSymbolicLink() && !stats.isDirectory()) {
         if (!shouldAdd) return;
         path = sp.join(dir, sp.relative(dir, path));

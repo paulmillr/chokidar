@@ -3267,6 +3267,32 @@ export function registerV6Tests(context: TestHarness): void {
       );
     });
 
+    it('should not report sibling symlinks while polling for a missing file', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      await write(dpath('target.txt'), 'target');
+      const sibling = dpath('sibling.txt');
+      await symlink('target.txt', sibling, 'file');
+      const missing = dpath('missing.txt');
+      const watcher = cwatch(missing, {
+        backend: 'polling',
+        pollingInterval: 25,
+        followSymlinks: false,
+      });
+      const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+      watcher.on(EV.ALL, allSpy);
+      await waitForWatcher(watcher);
+      // Advance past Windows NTFS's 15.625 ms directory mtime tick before creating the file.
+      await delay(50);
+
+      await write(missing, 'now present');
+      await waitFor([[allSpy, 1, [EV.ADD, missing]]]);
+      await internals(watcher).drainTasks();
+      deepEqual(
+        allSpy.calls.map(([event, path]) => [event, path]),
+        [[EV.ADD, missing]]
+      );
+    });
+
     it('should watch a parent added after a missing child', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const watcher = cwatch(dpath('not-yet.txt'), {
