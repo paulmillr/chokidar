@@ -233,11 +233,7 @@ export function numberStats(stats: Stats): Stats {
 }
 export function logicalPathKey(path: Path): LogicalPathKey {
   const resolved = sp.resolve(path);
-  return (
-    isWindows || !resolved.includes('\\')
-      ? resolved.replace(BACK_SLASH_RE, '/')
-      : normalizePath(resolved)
-  ) as LogicalPathKey;
+  return (isWindows ? resolved.replace(BACK_SLASH_RE, '/') : resolved) as LogicalPathKey;
 }
 function isInsideRelativePath(relative: string): boolean {
   return relative !== '..' && !relative.startsWith(`..${sp.sep}`) && !sp.isAbsolute(relative);
@@ -278,11 +274,15 @@ function compileMatcher(matcher: Matcher): MatchFunction {
   }
   return () => false;
 }
+/**
+ * Compiles internal matchers. `MatcherObject` entries compare normalized prefixes
+ * directly and expect pre-resolved absolute candidates (e.g. from `logicalPathKey`).
+ */
 export function compileMatchers(matchers: readonly Matcher[]): MatchFunction {
   const patterns = matchers.map(compileMatcher);
   if (patterns.length === 0) return () => false;
   return (candidate: string, stats?: Stats): boolean => {
-    const normalized = normalizePath(candidate);
+    const normalized = isWindows ? normalizePath(candidate) : sp.normalize(candidate);
     for (let i = 0; i < patterns.length; i++) {
       if (patterns[i](normalized, stats)) return true;
     }
@@ -291,18 +291,18 @@ export function compileMatchers(matchers: readonly Matcher[]): MatchFunction {
 }
 export function normalizeMatcher(matcher: Matcher, cwd: string = process.cwd()): Matcher {
   if (typeof matcher === 'string') {
-    return normalizePath(sp.resolve(cwd, matcher));
+    return sp.resolve(cwd, matcher);
   }
   if (isMatcherObject(matcher)) {
     return {
-      path: normalizePath(sp.resolve(cwd, matcher.path)),
+      path: sp.resolve(cwd, matcher.path),
       recursive: matcher.recursive,
     };
   }
   return matcher;
 }
 
-const REPLACER_RE = /^\.[/\\]/;
+const REPLACER_RE = isWindows ? /^\.[/\\]/ : /^\.\//;
 export type WatchHelperContext = {
   capturePathGeneration: () => number;
   isntIgnored: (path: Path, stats?: EntryInfo['stats']) => boolean;

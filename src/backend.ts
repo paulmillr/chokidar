@@ -541,9 +541,12 @@ type PollSubscriber = {
   rawEmitter: WatchHandlers['rawEmitter'];
 };
 
-type PollingSubscriptionOptions = Pick<PollSubscriber, 'interval' | 'persistent'>;
+type PollingSubscriptionOptions = Pick<PollSubscriber, 'interval' | 'persistent'> & {
+  followSymlinks: boolean;
+};
 
 type PollResource = SharedResourceState<PollSubscriber> & {
+  followSymlinks: boolean;
   scheduler: Scheduler;
   interval: number;
   persistent: boolean;
@@ -557,6 +560,8 @@ type PollResource = SharedResourceState<PollSubscriber> & {
 
 const MISSING_POLL_OBSERVATION: MissingPollObservation = Object.freeze({ missing: true });
 const PollingInstances = new Map<BackendResourceKey, Map<Scheduler, PollResource>>();
+// A link and its target have independent identities, metadata and change histories.
+const LinkPollingInstances = new Map<BackendResourceKey, Map<Scheduler, PollResource>>();
 
 export function isMissingObservation(
   observation: PollObservation
@@ -611,7 +616,7 @@ async function pollResource(resource: PollResource): Promise<void> {
   const startedAt = resource.scheduler.now();
   let current: PollObservation | undefined;
   try {
-    current = await stat(resource.resource);
+    current = await (resource.followSymlinks ? stat : lstat)(resource.resource);
   } catch (error) {
     if (isMissingError(error)) {
       current = MISSING_POLL_OBSERVATION;
@@ -689,10 +694,11 @@ export function setPollingListener(
 ): BackendSubscription | undefined {
   const resourceKey = fullPath as BackendResourceKey;
   const subscriber: PollSubscriber = { watchedPath: path, ...options, ...handlers };
-  let resources = PollingInstances.get(resourceKey);
+  const instances = options.followSymlinks ? PollingInstances : LinkPollingInstances;
+  let resources = instances.get(resourceKey);
   if (!resources) {
     resources = new Map();
-    PollingInstances.set(resourceKey, resources);
+    instances.set(resourceKey, resources);
   }
   let resource = resources.get(scheduler);
   if (!resource) {
@@ -700,6 +706,7 @@ export function setPollingListener(
       resource: resourceKey,
       generation: allocateSharedResourceGeneration(),
       scheduler,
+      followSymlinks: options.followSymlinks,
       subscribers: new Set(),
       interval: options.interval,
       persistent: options.persistent,
@@ -733,10 +740,10 @@ export function setPollingListener(
         resource.closed = true;
         if (resource.timer) resource.scheduler.clearTimeout(resource.timer);
         resource.timer = undefined;
-        const currentResources = PollingInstances.get(resourceKey);
+        const currentResources = instances.get(resourceKey);
         if (currentResources?.get(scheduler) === resource) {
           currentResources.delete(scheduler);
-          if (currentResources.size === 0) PollingInstances.delete(resourceKey);
+          if (currentResources.size === 0) instances.delete(resourceKey);
         }
         if (resource.currentPoll) {
           await Promise.allSettled([resource.currentPoll]);

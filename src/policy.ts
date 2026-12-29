@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
 import * as sp from 'node:path';
 import {
   EVENTS,
@@ -49,6 +49,7 @@ type EventPolicyContext = {
   capturePathGeneration: () => number;
   isPathGenerationActive: (path: Path, generation: number) => boolean;
   isReady: () => boolean;
+  isIgnored: (path: Path, stats?: Stats) => boolean;
   remove: (directory: string, item: string) => void;
   handleError: (error: unknown) => void;
   publish: (event: EventName, args: EmitArgs | EmitErrorArgs) => void;
@@ -184,7 +185,7 @@ export class EventPolicy {
         if (this.context.isClosed()) return;
         if (error) {
           this.context.handleError(error);
-        } else if (currentStats) {
+        } else if (currentStats && !this.context.isIgnored(sourcePath, currentStats)) {
           if (args.length > 1) args[1] = currentStats;
           else args.push(currentStats);
           this.context.publish(event, args);
@@ -211,7 +212,8 @@ export class EventPolicy {
           }
           const heldArgs: EmitArgs = [this.presentPath(held.path)];
           if (held.stats) heldArgs.push(held.stats);
-          this.context.publish(EVENTS.ADD, heldArgs);
+          if (!this.context.isIgnored(held.path, held.stats))
+            this.context.publish(EVENTS.ADD, heldArgs);
         },
       };
       held.timer = this.setTimeout(held.release, EMPTY_FILE_HOLD);
@@ -227,7 +229,8 @@ export class EventPolicy {
           suppressedCount > 0 &&
           pending?.replay &&
           this.context.lifecycle.isActive(generation) &&
-          this.context.isPathGenerationActive(logicalKey, pathGeneration)
+          this.context.isPathGenerationActive(logicalKey, pathGeneration) &&
+          !this.context.isIgnored(pending.path, pending.stats)
         ) {
           void this.emit(EVENTS.CHANGE, pending.path, pending.stats);
         }
@@ -261,7 +264,8 @@ export class EventPolicy {
           pending.replay = false;
           const heldArgs: EmitArgs = [this.presentPath(pending.path)];
           if (pending.stats) heldArgs.push(pending.stats);
-          this.context.publish(EVENTS.CHANGE, heldArgs);
+          if (!this.context.isIgnored(pending.path, pending.stats))
+            this.context.publish(EVENTS.CHANGE, heldArgs);
         };
         pending.held = { timer: this.setTimeout(release, EMPTY_FILE_HOLD), release };
         return;
@@ -275,14 +279,15 @@ export class EventPolicy {
     ) {
       const fullPath = options.cwd ? sp.join(options.cwd, path) : path;
       try {
-        stats = await stat(fullPath);
+        stats = await (options.followSymlinks ? stat : lstat)(fullPath);
       } catch (error) {
         this.context.handleError(error);
       }
       if (
         !stats ||
         !this.context.lifecycle.isActive(generation) ||
-        !this.context.isPathGenerationActive(logicalKey, pathGeneration)
+        !this.context.isPathGenerationActive(logicalKey, pathGeneration) ||
+        this.context.isIgnored(sourcePath, stats)
       ) {
         return;
       }
@@ -359,7 +364,7 @@ export class EventPolicy {
       const task = (async () => {
         let current: Stats;
         try {
-          current = await stat(fullPath);
+          current = await (this.context.options.followSymlinks ? stat : lstat)(fullPath);
         } catch (error) {
           if (!isCurrent()) return;
           if (isMissingError(error)) {

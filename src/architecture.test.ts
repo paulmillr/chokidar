@@ -10,7 +10,13 @@ import {
   selectBackend,
 } from './backend.js';
 import type { BackendResourceKey } from './runtime.js';
-import { isSameOrInside, isStrictlyInside, normalizePath, WatchHelper } from './runtime.js';
+import {
+  isCleanPosixPath,
+  isSameOrInside,
+  isStrictlyInside,
+  normalizePath,
+  WatchHelper,
+} from './runtime.js';
 import { LifecycleScope, resolveRecursiveCandidate } from './tree.js';
 
 export function registerArchitectureTests(reportTestFailure: (error: unknown) => never): void {
@@ -71,6 +77,18 @@ export function registerArchitectureTests(reportTestFailure: (error: unknown) =>
       equal(normalizePath('/home/user/../file.txt'), '/home/file.txt');
       equal(normalizePath('/home/user/.'), '/home/user');
       equal(normalizePath('/home/user/..'), '/home');
+      equal(normalizePath('/'), '/');
+      equal(normalizePath('/.'), '/');
+      equal(normalizePath('/..'), '/');
+      equal(normalizePath('/a/.b/'), '/a/.b/');
+      equal(isCleanPosixPath('/'), true);
+      equal(isCleanPosixPath('/a/.config/..c'), true);
+      equal(isCleanPosixPath('/a/.b/'), true);
+      equal(isCleanPosixPath('/.'), false);
+      equal(isCleanPosixPath('/..'), false);
+      equal(isCleanPosixPath('/a/./b'), false);
+      equal(isCleanPosixPath('/a/../b'), false);
+      equal(isCleanPosixPath('//unc/share'), false);
     });
 
     it('normalizes current-directory spellings without rewriting literal backslashes in WatchHelper', () => {

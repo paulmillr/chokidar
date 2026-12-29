@@ -504,13 +504,38 @@ export function registerV6Tests(context: TestHarness): void {
       await symlink(secretDir, liveLink, isWindows ? 'junction' : 'dir');
       await delay(250);
       equal(
-        events.some(([event, path]) => event === EV.ADD && path === liveTarget),
+        events.some(([event]) => event === EV.ADD || event === EV.ADD_DIR),
         false
       );
-      equal(
-        events.some(([event]) => event === EV.ADD),
-        false
-      );
+      equal(internals(liveWatcher).watched.has(logicalPathKey(liveLink)), false);
+    });
+
+    it('should refresh ignored paths on both sides of a symlink change', async () => {
+      const safe = dpath('safe');
+      const secret = dpath('secret');
+      const link = dpath('link');
+      const file = sp.join(link, 'file');
+      const type = isWindows ? 'junction' : 'dir';
+      await mkdir(safe, { recursive: true });
+      await mkdir(secret);
+      await write(sp.join(safe, 'file'), 'safe');
+      await write(sp.join(secret, 'file'), 'private');
+      await symlink(safe, link, type);
+      const watcher = new chokidar.FSWatcher({ ignored: secret });
+      const alias = new chokidar.FSWatcher({ ignored: { path: file } });
+      WATCHERS.push(watcher, alias);
+      const byTarget = internals(watcher);
+      const byAlias = internals(alias);
+      equal(byTarget.isIgnored(file, await lstat(file)), false);
+      equal(byAlias.isIgnored(sp.join(safe, 'file')), true);
+
+      await rmr(link);
+      await symlink(secret, link, type);
+      equal(byTarget.isIgnored(file, await lstat(file)), true);
+      equal(byAlias.isIgnored(sp.join(secret, 'file')), true);
+      equal(byAlias.isIgnored(sp.join(safe, 'file')), false);
+      await unlink(file);
+      equal(byTarget.isIgnored(file), true);
     });
 
     it('should invalidate cached directory realpaths when a chained symlink is retargeted', async () => {
@@ -562,6 +587,79 @@ export function registerV6Tests(context: TestHarness): void {
     });
 
     if (!isWindows) {
+      it('should preserve literal backslashes in POSIX entry names and ignore checks', async () => {
+        const name = '.\\sibling';
+        const root = dpath('root');
+        await mkdir(sp.join(root, name), { recursive: true });
+        await mkdir(sp.join(root, 'sibling'));
+        await write(sp.join(root, name, 'allowed'), 'allowed');
+        await write(sp.join(root, 'sibling', 'private'), 'private');
+        const cwd = process.cwd();
+        process.chdir(root);
+        try {
+          const watcher = cwatch('./', { ignored: 'sibling', backend: 'native' });
+          const added = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, added);
+          await waitForWatcher(watcher);
+          deepEqual(
+            added.calls.map(([path]) => path),
+            [sp.join(name, 'allowed')]
+          );
+          await watcher.close();
+        } finally {
+          process.chdir(cwd);
+        }
+      });
+
+      it('should keep unfollowed link observations separate from target polling', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const target = dpath('target');
+        const link = dpath('link');
+        await write(target, 'initial');
+        await symlink(target, link);
+        const options = { backend: 'polling', pollingInterval: 15, ignoreInitial: true } as const;
+        const followed = cwatch(link, options);
+        const unfollowed = cwatch(link, { ...options, followSymlinks: false });
+        const changed = createSpy<EmitArgs, void>();
+        const linkChanged = createSpy<EmitArgs, void>();
+        followed.on(EV.CHANGE, changed);
+        unfollowed.on(EV.CHANGE, linkChanged);
+        await Promise.all([waitForWatcher(followed), waitForWatcher(unfollowed)]);
+        await write(target, 'target changed');
+        await waitFor([changed]);
+        await delay(100);
+        equal(linkChanged.callCount, 0);
+      });
+
+      it('should recheck ignored targets after waiting for a write', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const file = dpath('pending');
+        const secret = dpath('secret');
+        await write(file, 'initial');
+        await write(secret, 'private');
+        const scheduler = new VirtualScheduler();
+        const watcher = new chokidar.FSWatcher(
+          {
+            ignored: secret,
+            cwd: context.currentDir,
+            awaitWriteFinish: { pollInterval: 10, stabilityThreshold: 10 },
+          },
+          scheduler
+        );
+        WATCHERS.push(watcher);
+        const state = internals(watcher);
+        state.readyEmitted = true;
+        const added = createSpy<EmitArgs, void>();
+        watcher.on(EV.ADD, added);
+        await state.emitEvent(EV.ADD, file, await lstat(file));
+        await unlink(file);
+        await symlink(secret, file);
+        scheduler.advanceBy(10);
+        await state.drainTasks();
+        equal(state.pendingWrites.size, 0);
+        equal(added.callCount, 0);
+      });
+
       it('should stop polling a followed file symlink once retargeted to an ignored file', async () => {
         const safeDir = dpath('poll-link-safe');
         const secretDir = dpath('poll-link-secret');
@@ -581,7 +679,8 @@ export function registerV6Tests(context: TestHarness): void {
           ignoreInitial: true,
         });
         const changed = createSpy<EmitArgs, void>();
-        watcher.on(EV.CHANGE, changed);
+        const raw = createSpy<FSWatcherEventMap['raw'], void>();
+        watcher.on(EV.CHANGE, changed).on(EV.RAW, raw);
         await waitForWatcher(watcher);
 
         // Retarget the symlink to an ignored file and modify the ignored file.
@@ -593,6 +692,7 @@ export function registerV6Tests(context: TestHarness): void {
         await delay(250);
 
         equal(changed.called, false);
+        equal(raw.called, false);
         equal(internals(watcher).closers.has(logicalPathKey(fileLink)), false);
 
         // Also ensure handleFile does not emit add for a followed symlink when passed target stat().
@@ -650,6 +750,35 @@ export function registerV6Tests(context: TestHarness): void {
         });
       }
     }
+
+    it('should reject nested native callbacks through unfollowed directory links', async () => {
+      const root = dpath('watched');
+      const target = dpath('outside');
+      await mkdir(root, { recursive: true });
+      await mkdir(target);
+      await write(sp.join(target, 'private'), 'private');
+      await symlink(target, sp.join(root, 'link'), isWindows ? 'junction' : 'dir');
+      const watcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        followSymlinks: false,
+      });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      helper.recursiveRoot = root;
+      const added = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, added);
+      await state.handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: sp.resolve(root) as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.join('link', 'private'),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      equal(added.callCount, 0);
+      equal(state.watched.has(logicalPathKey(sp.join(root, 'link'))), false);
+    });
 
     it('should replace a tracked file when a nested descendant arrives first', async () => {
       const root = sp.join(context.currentDir, 'file-to-nested-dir');
@@ -3732,12 +3861,18 @@ export function registerV6Tests(context: TestHarness): void {
         const changeSpy = createSpy<EmitArgs, void>();
         watcher.on(EV.CHANGE, changeSpy);
 
+        const rawSpy = createSpy<FSWatcherEventMap['raw'], void>();
+        watcher.on(EV.RAW, rawSpy);
         await write(sp.join(parentDir, `sibling-of-${type}.txt`), 'sibling');
         // A sibling sharing the parent's basename must not trigger a parent rescan either.
         await write(sp.join(parentDir, 'same'), `same-name-${type}`);
         await delay(300);
         await state.drainTasks();
         equal(reads.filter((path) => path === sp.resolve(parentDir)).length, 0);
+        equal(
+          rawSpy.calls.some(([, name]) => name?.includes('sibling-of-')),
+          false
+        );
 
         await write(sp.join(release, 'app.txt'), `changed through ${type}`);
         await waitFor([[changeSpy, 1]]);
@@ -3763,10 +3898,15 @@ export function registerV6Tests(context: TestHarness): void {
       const sibling = dpath('sibling.txt');
       await symlink('target.txt', sibling, 'file');
       const missing = dpath('missing.txt');
+      const checked: string[] = [];
       const watcher = cwatch(missing, {
         backend: 'polling',
         pollingInterval: 25,
         followSymlinks: false,
+        ignored: (path) => {
+          checked.push(path);
+          return false;
+        },
       });
       const allSpy = createSpy<FSWatcherEventMap['all'], void>();
       watcher.on(EV.ALL, allSpy);
@@ -3777,6 +3917,10 @@ export function registerV6Tests(context: TestHarness): void {
       await write(missing, 'now present');
       await waitFor([[allSpy, 1, [EV.ADD, missing]]]);
       await internals(watcher).drainTasks();
+      equal(
+        checked.some((path) => path.endsWith('sibling.txt')),
+        false
+      );
       deepEqual(
         allSpy.calls.map(([event, path]) => [event, path]),
         [[EV.ADD, missing]]
