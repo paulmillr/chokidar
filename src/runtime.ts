@@ -1,4 +1,4 @@
-import type { BigIntStats, Stats, WatchEventType } from 'node:fs';
+import { type BigIntStats, Stats, type WatchEventType } from 'node:fs';
 import { type as osType } from 'node:os';
 import * as sp from 'node:path';
 import { clearTimeout as nodeClearTimeout, setTimeout as nodeSetTimeout } from 'node:timers';
@@ -169,6 +169,12 @@ export type StatIdentity = {
   ino: number;
   mode: number;
 };
+function nsToMs(ns: bigint): number {
+  const sec = ns / 1_000_000_000n;
+  const nsec = ns % 1_000_000_000n;
+  // Node's own number formula, so both kinds of Stats agree exactly.
+  return Number(sec) * 1e3 + Number(nsec) / 1e6;
+}
 /**
  * Plain-number size, mtime, inode, and mode. readdirp returns BigIntStats on Windows,
  * which never compare equal to the number Stats of `lstat`.
@@ -176,16 +182,40 @@ export type StatIdentity = {
 export function statIdentity(stats: Stats): StatIdentity {
   if (typeof stats.mtimeMs !== 'bigint') return stats;
   const big = stats as unknown as BigIntStats;
-  const sec = big.mtimeNs / 1_000_000_000n;
-  const nsec = big.mtimeNs % 1_000_000_000n;
-  // Node's own number formula, so both kinds of Stats agree exactly.
-  const mtimeMs = Number(sec) * 1e3 + Number(nsec) / 1e6;
   return {
     size: Number(big.size),
-    mtimeMs,
+    mtimeMs: nsToMs(big.mtimeNs),
     ino: Number(big.ino),
     mode: Number(big.mode),
   };
+}
+const STATS_NUMBER_FIELDS = [
+  'dev',
+  'mode',
+  'nlink',
+  'uid',
+  'gid',
+  'rdev',
+  'blksize',
+  'ino',
+  'size',
+  'blocks',
+] as const;
+/**
+ * The number `fs.Stats` that listeners and ignore predicates are typed to receive.
+ * readdirp returns BigIntStats on Windows; everything else is passed through.
+ * Date fields stay lazy via `Stats.prototype` getters with zero eager allocations.
+ */
+export function numberStats(stats: Stats): Stats {
+  if (typeof stats.mtimeMs !== 'bigint') return stats;
+  const big = stats as unknown as BigIntStats;
+  const result = Object.create(Stats.prototype) as Record<string, number>;
+  for (const field of STATS_NUMBER_FIELDS) result[field] = Number(big[field]);
+  result.atimeMs = nsToMs(big.atimeNs);
+  result.mtimeMs = nsToMs(big.mtimeNs);
+  result.ctimeMs = nsToMs(big.ctimeNs);
+  result.birthtimeMs = nsToMs(big.birthtimeNs);
+  return result as unknown as Stats;
 }
 export function logicalPathKey(path: Path): LogicalPathKey {
   const resolved = sp.resolve(path);
@@ -302,11 +332,13 @@ export class WatchHelper {
     return helper;
   }
   filterPath(entry: EntryInfo): boolean {
-    return entry.stats?.isSymbolicLink()
+    const stats = entry.stats ? (entry.stats = numberStats(entry.stats)) : undefined;
+    return stats?.isSymbolicLink()
       ? this.filterDir(entry)
-      : this.context.isntIgnored(sp.join(this.watchPath, entry.path), entry.stats);
+      : this.context.isntIgnored(sp.join(this.watchPath, entry.path), stats);
   }
   filterDir(entry: EntryInfo): boolean {
-    return this.context.isntIgnored(sp.join(this.watchPath, entry.path), entry.stats);
+    const stats = entry.stats ? (entry.stats = numberStats(entry.stats)) : undefined;
+    return this.context.isntIgnored(sp.join(this.watchPath, entry.path), stats);
   }
 }

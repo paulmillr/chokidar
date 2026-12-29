@@ -22,6 +22,7 @@ import {
   isWindows,
   logicalPathKey,
   type NativeTrigger,
+  numberStats,
   type Path,
   type SchedulerTimer,
 } from './runtime.js';
@@ -89,6 +90,7 @@ function consumeDirectoryStream(
 ): Promise<ScanOutcome> {
   const tasks: Promise<void>[] = [];
   stream.on('data', (entry) => {
+    if (entry.stats) entry.stats = numberStats(entry.stats);
     let result: void | Promise<void>;
     try {
       result = onEntry(entry);
