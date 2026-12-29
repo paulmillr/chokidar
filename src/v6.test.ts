@@ -3503,6 +3503,58 @@ export function registerV6Tests(context: TestHarness): void {
       );
     });
 
+    it('should not rescan the parent of a watched symlink for its siblings', async () => {
+      const release = dpath('releases/1');
+      const release2 = dpath('releases/2');
+      mkdirSync(release, { recursive: true });
+      mkdirSync(release2, { recursive: true });
+      await write(sp.join(release, 'app.txt'), 'app');
+      await write(sp.join(release2, 'next.txt'), 'next');
+      const parentDir = dpath('same');
+      mkdirSync(parentDir, { recursive: true });
+      const links = [
+        [sp.join(parentDir, 'current-dir'), release, 'dir'],
+        [sp.join(parentDir, 'current-file'), sp.join(release, 'app.txt'), 'file'],
+      ] as const;
+      for (const [link, target, type] of links) {
+        await symlink(target, link, type);
+        const watcher = cwatch(link, { backend: 'native', ignoreInitial: true, atomic: false });
+        await waitForWatcher(watcher);
+        const state = internals(watcher);
+        const originalRead = state.handler.readDirectory.bind(state.handler);
+        const reads: string[] = [];
+        state.handler.readDirectory = (...args) => {
+          reads.push(sp.resolve(args[0]));
+          return originalRead(...args);
+        };
+        const changeSpy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, changeSpy);
+
+        await write(sp.join(parentDir, `sibling-of-${type}.txt`), 'sibling');
+        // A sibling sharing the parent's basename must not trigger a parent rescan either.
+        await write(sp.join(parentDir, 'same'), `same-name-${type}`);
+        await delay(300);
+        await state.drainTasks();
+        equal(reads.filter((path) => path === sp.resolve(parentDir)).length, 0);
+
+        await write(sp.join(release, 'app.txt'), `changed through ${type}`);
+        await waitFor([[changeSpy, 1]]);
+        if (type === 'dir') {
+          // Retargeting a directly watched dir symlink must keep a single closer and emit no dir change.
+          const addSpy = createSpy<EmitArgs, void>();
+          const dirChangeSpy = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, addSpy).on(EV.CHANGE, dirChangeSpy);
+          await symlink(release2, `${link}-next`, 'dir');
+          await rename(`${link}-next`, link);
+          await waitFor([[addSpy, 1, [sp.join(link, 'next.txt')]]]);
+          await state.drainTasks();
+          equal(state.closers.get(logicalPathKey(link))?.length, 1);
+          equal(calledWith(dirChangeSpy, [link]), false);
+        }
+        await watcher.close();
+      }
+    });
+
     it('should not report sibling symlinks while polling for a missing file', async () => {
       await mkdir(context.currentDir, { recursive: true });
       await write(dpath('target.txt'), 'target');

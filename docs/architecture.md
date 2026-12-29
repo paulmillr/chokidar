@@ -80,7 +80,9 @@ never on replay.
 **Native per-directory.** One `fs.watch` per exact directory key. Files never own handles: a file
 inside a watched directory is a filtered child of that directory's subscription, an explicitly
 watched file subscribes to its parent and filters its basename, and a followed file symlink
-subscribes to the target's parent and projects the candidate back to the logical link. A runtime
+subscribes to the target's parent and projects the candidate back to the logical link. A directly
+watched directory symlink also subscribes to the link's own parent, filtered to the link's name,
+because the directory handle follows the link and cannot report a retarget. A runtime
 handle error retires the shared handle and notifies every subscriber, including any that attached
 while the error was being classified; each re-subscribes (at most 3 times without an intervening
 event) and reconciles its path with a nameless invalidation.

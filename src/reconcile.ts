@@ -1,5 +1,5 @@
-import type { Stats } from 'node:fs';
-import { realpath as fsrealpath, lstat, readlink, stat } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { access, realpath as fsrealpath, lstat, readlink, stat } from 'node:fs/promises';
 import * as sp from 'node:path';
 import type { EntryInfo, ReaddirpStream } from 'readdirp';
 import {
@@ -48,6 +48,15 @@ function recoveryTrigger(resource: string): NativeTrigger {
     sequence: Number.MAX_SAFE_INTEGER,
     observedAt: backendNow(),
   };
+}
+
+async function isReadable(path: string): Promise<boolean> {
+  try {
+    await access(path, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function sameMappedFileSnapshot(left: MappedFileSnapshot, right: MappedFileSnapshot): boolean {
@@ -1071,8 +1080,10 @@ export class ObservationEngine {
           logicalPathKey(previousTarget) !== logicalPathKey(currentTarget));
       if (targetChanged) {
         const previousKind = fsw.tree.observed.get(logicalKey)?.kind;
+        const isRoot = fsw.isRoot(candidate);
         fsw.removePath(parentPath, item, previousKind === 'directory');
-        if (!currentTarget || !this.isHelperActive(rootHelper, candidate)) return;
+        // removePath already re-arms a directly watched root via rewatchMissingPath.
+        if (isRoot || !currentTarget || !this.isHelperActive(rootHelper, candidate)) return;
         const linkHelper = helper().fork(candidate);
         linkHelper.recursiveRoot = undefined;
         await this.addPathOnce(candidate, false, linkHelper, depth);
@@ -1097,7 +1108,7 @@ export class ObservationEngine {
         const linkHelper = helper().fork(candidate);
         linkHelper.recursiveRoot = undefined;
         await this.addPathOnce(candidate, false, linkHelper, depth);
-      } else {
+      } else if (!fsw.tree.watched.has(logicalKey)) {
         fsw.emitEvent(EV.CHANGE, candidate, stats);
       }
       return;
@@ -1592,6 +1603,28 @@ export class ObservationEngine {
               onRootMissing: rewatchTarget,
             });
           }
+          // A link parent is watched solely for the link's own retarget/removal.
+          // Ignore sibling notifications; only check whether the parent itself vanished
+          // when the OS reports the parent's own name or a nameless event.
+          if (wh.linkParent) {
+            if (
+              trigger.relativePath !== null &&
+              sp.basename(candidate) !== sp.basename(sp.resolve(dir))
+            ) {
+              return;
+            }
+            return (async () => {
+              try {
+                if ((await lstat(dir)).isDirectory()) return;
+              } catch (error) {
+                if (!isMissingError(error)) {
+                  this.reportError(error);
+                  return;
+                }
+              }
+              removeObserved(dir);
+            })();
+          }
         }
         return observeDirectory(dir, currentStats, trigger);
       };
@@ -1604,7 +1637,7 @@ export class ObservationEngine {
         target ? sp.join(dir, target) : dir
       );
 
-      if (target && targetPath && closer) {
+      if (target && targetPath && closer && !wh.linkParent) {
         // The target may have appeared after the caller's failed lstat and
         // before this subscription existed; nothing would report it.
         const check = recoveryTrigger(sp.resolve(dir));
@@ -1679,6 +1712,27 @@ export class ObservationEngine {
       }
     }
     return closer;
+  }
+
+  /** Observe a directly watched symlink through its parent, filtered to the link's name. */
+  private async watchLinkParent(
+    wh: WatchHelper,
+    initialAdd: boolean,
+    depth: number
+  ): Promise<(() => void | Promise<void>) | undefined> {
+    const parent = sp.dirname(wh.watchPath);
+    const parentStats = await stat(parent);
+    const parentHelper = this.fsw.createHelper(parent);
+    parentHelper.pathGeneration = wh.pathGeneration;
+    parentHelper.linkParent = true;
+    return this.handleDirectory(
+      parent,
+      parentStats,
+      initialAdd,
+      depth,
+      sp.basename(wh.watchPath),
+      parentHelper
+    );
   }
 
   /**
@@ -1787,9 +1841,28 @@ export class ObservationEngine {
         }
         // The directory vanished before it could be subscribed: keep climbing.
         if (target && !closer) return 'watch-parent';
-        // preserve this symlink's target path
+        // Preserve this symlink's target path before subscribing to its parent so
+        // an immediate parent callback cannot misclassify setup as a retarget.
         if (isSymbolicLink) {
           this.fsw.tree.symlinkPaths.set(absPath, targetPath);
+        }
+        // The directory handle follows the link, so only the link's own parent
+        // reports a retarget. watchRootParent covers per-directory Windows, and an
+        // unreadable parent cannot be watched but must not fail the directory.
+        const { polling, perDirectory } = this.fsw.options.backendCapabilities;
+        if (
+          isSymbolicLink &&
+          !priorWh &&
+          !target &&
+          !polling &&
+          !(isWindows && perDirectory) &&
+          (await isReadable(sp.dirname(wh.watchPath)))
+        ) {
+          const directoryCloser = closer;
+          const parentCloser = await this.watchLinkParent(wh, initialAdd, depth);
+          closer = async () => {
+            await Promise.allSettled([directoryCloser?.(), parentCloser?.()]);
+          };
         }
       } else if (isSymbolicLink && !follow) {
         const linkTarget = await readlink(path);
@@ -1804,22 +1877,11 @@ export class ObservationEngine {
           initialAdd && Boolean(wh.recursiveRoot),
           retainsNativeFact
         );
+        this.fsw.tree.symlinkPaths.set(logicalPathKey(path), linkTarget);
         if (wh.recursiveRoot) {
-          this.fsw.tree.symlinkPaths.set(logicalPathKey(path), linkTarget);
           return 'complete';
         }
-        const parent = sp.dirname(wh.watchPath);
-        const parentStats = await stat(parent);
-        const parentHelper = this.fsw.createHelper(parent);
-        parentHelper.pathGeneration = wh.pathGeneration;
-        const parentCloser = await this.handleDirectory(
-          parent,
-          parentStats,
-          initialAdd,
-          depth,
-          sp.basename(wh.watchPath),
-          parentHelper
-        );
+        const parentCloser = await this.watchLinkParent(wh, initialAdd, depth);
         const deletionCloser = this.watchSymlinkDeletion(wh.watchPath);
         if (!this.isHelperActive(wh)) {
           if (fileCloser) await fileCloser();
@@ -1836,7 +1898,6 @@ export class ObservationEngine {
               .map((backendCloser) => backendCloser())
           );
         };
-        this.fsw.tree.symlinkPaths.set(logicalPathKey(path), linkTarget);
       } else {
         if (followedTarget) {
           this.fsw.tree.symlinkPaths.set(logicalPathKey(path), followedTarget);
@@ -1860,18 +1921,7 @@ export class ObservationEngine {
           : undefined;
         let parentCloser: (() => void | Promise<void>) | undefined;
         if (retainsNativeFact && followedTarget) {
-          const parent = sp.dirname(wh.watchPath);
-          const parentStats = await stat(parent);
-          const parentHelper = this.fsw.createHelper(parent);
-          parentHelper.pathGeneration = wh.pathGeneration;
-          parentCloser = await this.handleDirectory(
-            parent,
-            parentStats,
-            initialAdd,
-            depth,
-            sp.basename(wh.watchPath),
-            parentHelper
-          );
+          parentCloser = await this.watchLinkParent(wh, initialAdd, depth);
         }
         const fileClosers = [fileCloser, targetCloser, parentCloser].filter(
           (candidate): candidate is () => void | Promise<void> => candidate !== undefined
