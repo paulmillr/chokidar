@@ -62,7 +62,7 @@ function sameChangeStats(left: Stats | undefined, right: Stats | undefined): boo
   if (left === undefined || right === undefined) return false;
   const a = statIdentity(left);
   const b = statIdentity(right);
-  return a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino;
+  return a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && a.mode === b.mode;
 }
 
 /** Converts truthful tree transitions into the public, timing-aware event API. */

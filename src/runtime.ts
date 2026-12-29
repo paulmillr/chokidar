@@ -163,9 +163,14 @@ export function normalizePath(path: Path): Path {
   if (unc && !normalized.startsWith('//')) normalized = `/${normalized}`;
   return normalized === './' ? '.' : normalized;
 }
-export type StatIdentity = { size: number; mtimeMs: number; ino: number };
+export type StatIdentity = {
+  size: number;
+  mtimeMs: number;
+  ino: number;
+  mode: number;
+};
 /**
- * Plain-number size, mtime, and inode. readdirp returns BigIntStats on Windows,
+ * Plain-number size, mtime, inode, and mode. readdirp returns BigIntStats on Windows,
  * which never compare equal to the number Stats of `lstat`.
  */
 export function statIdentity(stats: Stats): StatIdentity {
@@ -175,7 +180,12 @@ export function statIdentity(stats: Stats): StatIdentity {
   const nsec = big.mtimeNs % 1_000_000_000n;
   // Node's own number formula, so both kinds of Stats agree exactly.
   const mtimeMs = Number(sec) * 1e3 + Number(nsec) / 1e6;
-  return { size: Number(big.size), mtimeMs, ino: Number(big.ino) };
+  return {
+    size: Number(big.size),
+    mtimeMs,
+    ino: Number(big.ino),
+    mode: Number(big.mode),
+  };
 }
 export function logicalPathKey(path: Path): LogicalPathKey {
   const resolved = sp.resolve(path);

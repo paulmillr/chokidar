@@ -186,6 +186,7 @@ export type ObservedPathFact = {
   size: number;
   mtimeMs: number;
   ino: number;
+  mode: number;
   kind: 'file' | 'directory' | 'symlink' | 'other';
   transition?: 'add' | 'change';
   rawEvent?: NativeTrigger['rawEvent'];
@@ -198,6 +199,7 @@ const INITIAL_OBSERVATION_FACT: ObservedPathFact = Object.freeze({
   size: 0,
   mtimeMs: 0,
   ino: 0,
+  mode: 0,
   kind: 'other',
   initialRecursive: true,
 });
@@ -218,6 +220,7 @@ function sameStatFact(fact: ObservedPathFact | undefined, stats: Stats): boolean
     fact?.size === current.size &&
     fact.mtimeMs === current.mtimeMs &&
     fact.ino === current.ino &&
+    fact.mode === current.mode &&
     fact.kind === statKind(stats)
   );
 }
@@ -312,11 +315,12 @@ export class TreeState {
   ): void {
     if (!this.observesNative()) return;
     if (!trigger && !initialRecursive && !retainWithoutTrigger) return;
-    const { size, mtimeMs, ino } = statIdentity(stats);
+    const { size, mtimeMs, ino, mode } = statIdentity(stats);
     this.observed.set(logicalPathKey(path), {
       size,
       mtimeMs,
       ino,
+      mode,
       kind: statKind(stats),
       transition,
       rawEvent: trigger?.rawEvent,

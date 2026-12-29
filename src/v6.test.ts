@@ -620,6 +620,30 @@ export function registerV6Tests(context: TestHarness): void {
       equal(distinctSpy.callCount, 2);
     });
 
+    if (!isWindows) {
+      it('should replay a rapid permission-only change', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const filePath = dpath('chmod-change.txt');
+        await write(filePath, 'same-size');
+        await chmod(filePath, 0o644);
+        const firstStats = await lstat(filePath);
+        const scheduler = new VirtualScheduler();
+        const watcher = new chokidar.FSWatcher({ atomic: false }, scheduler);
+        WATCHERS.push(watcher);
+        const spy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, spy);
+
+        await internals(watcher).emitEvent(EV.CHANGE, filePath, firstStats);
+        await chmod(filePath, 0o600);
+        const secondStats = await lstat(filePath);
+        equal(secondStats.size, firstStats.size);
+        equal(secondStats.mtimeMs, firstStats.mtimeMs);
+        await internals(watcher).emitEvent(EV.CHANGE, filePath, secondStats);
+        scheduler.advanceBy(50);
+        equal(spy.callCount, 2);
+      });
+    }
+
     it('should make close terminal and suppress a late ready event', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const watcher = cwatch(context.currentDir);
@@ -1303,6 +1327,27 @@ export function registerV6Tests(context: TestHarness): void {
       await watcher.close();
       equal(scheduler.activeCount, 0);
     });
+
+    if (!isWindows) {
+      it('should detect a polling permission-only change', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const filePath = dpath('polling-chmod.txt');
+        await write(filePath, 'same-size');
+        await chmod(filePath, 0o644);
+        const watcher = cwatch(filePath, {
+          usePolling: true,
+          pollingInterval: 10,
+          ignoreInitial: true,
+        });
+        await waitForWatcher(watcher);
+        const spy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, spy);
+
+        await chmod(filePath, 0o600);
+        await waitFor([spy]);
+        ok(calledWith(spy, [filePath]));
+      });
+    }
 
     it('should preserve an external fs.watchFile listener', async () => {
       await mkdir(context.currentDir, { recursive: true });

@@ -144,7 +144,7 @@ chokidar.watch('dir-or-file', {
 - `pollingInterval` (default: `100`) and `pollingBinaryInterval` (default: `300`, for recognized
   binary file extensions): polling periods in milliseconds, polling backend only. The polling
   backend requires them to be greater than zero; other backends replace an unusable value with the
-  default. Polling compares size, modification time, existence, and (except on Windows) inode
+  default. Polling compares size, modification time, mode, existence, and (except on Windows) inode
   between polls; an in-place write that changes none of these is not detected.
 - Environment overrides: `CHOKIDAR_USEPOLLING` forces polling when truthy and disables it when
   falsy, even if `backend: 'polling'` is set in code; `CHOKIDAR_INTERVAL` overrides
