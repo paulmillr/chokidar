@@ -147,16 +147,30 @@ export type EmitErrorArgs = [error: Error, stats?: Stats];
 export type EmitArgsWithName = [event: EventName, ...EmitArgs];
 const BACK_SLASH_RE = /\\/g;
 const DOUBLE_SLASH_RE = /\/\//g;
-export function normalizePath(path: Path): Path {
-  if (typeof path !== 'string') throw new TypeError('string expected');
-  if (
+function hasDotSegment(path: string): boolean {
+  let index = path.indexOf('/.');
+  while (index !== -1) {
+    const next = path.charCodeAt(index + 2);
+    if (Number.isNaN(next) || next === 47) return true;
+    if (next === 46) {
+      const after = path.charCodeAt(index + 3);
+      if (Number.isNaN(after) || after === 47) return true;
+    }
+    index = path.indexOf('/.', index + 2);
+  }
+  return false;
+}
+export function isCleanPosixPath(path: Path): boolean {
+  return (
     path.charCodeAt(0) === 47 &&
     !path.includes('\\') &&
     !path.includes('//') &&
-    !path.includes('/.')
-  ) {
-    return path;
-  }
+    !hasDotSegment(path)
+  );
+}
+export function normalizePath(path: Path): Path {
+  if (typeof path !== 'string') throw new TypeError('string expected');
+  if (isCleanPosixPath(path)) return path;
   const unix = path.replace(BACK_SLASH_RE, '/');
   const unc = unix.startsWith('//');
   let normalized = sp.normalize(unix).replace(BACK_SLASH_RE, '/').replace(DOUBLE_SLASH_RE, '/');
@@ -260,11 +274,7 @@ function compileMatcher(matcher: Matcher): MatchFunction {
     const root =
       sp.dirname(matcher.path) === matcher.path ? matcher.path : matcher.path.replace(/\/+$/, '');
     const prefix = root.endsWith('/') ? root : `${root}/`;
-    const rootIsAbsolute = sp.isAbsolute(root);
-    return (candidate) => {
-      if (candidate === root || candidate.startsWith(prefix)) return true;
-      return rootIsAbsolute && !sp.isAbsolute(candidate) && isSameOrInside(root, candidate);
-    };
+    return (candidate) => candidate === root || candidate.startsWith(prefix);
   }
   return () => false;
 }

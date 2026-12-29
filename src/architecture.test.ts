@@ -63,6 +63,14 @@ export function registerArchitectureTests(reportTestFailure: (error: unknown) =>
     it('normalizes separators while preserving UNC roots', () => {
       equal(normalizePath('folder\\child\\..\\file.txt'), 'folder/file.txt');
       equal(normalizePath('//server/share/folder'), '//server/share/folder');
+      equal(
+        normalizePath('/home/user/.config/..child/file.txt'),
+        '/home/user/.config/..child/file.txt'
+      );
+      equal(normalizePath('/home/user/./file.txt'), '/home/user/file.txt');
+      equal(normalizePath('/home/user/../file.txt'), '/home/file.txt');
+      equal(normalizePath('/home/user/.'), '/home/user');
+      equal(normalizePath('/home/user/..'), '/home');
     });
 
     it('normalizes current-directory spellings without rewriting literal backslashes in WatchHelper', () => {

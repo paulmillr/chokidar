@@ -15,6 +15,7 @@ import {
   EVENTS as EV,
   type EventName,
   type FSWInstanceOptions,
+  isCleanPosixPath,
   isIBMi,
   isMatcherObject,
   isMissingError,
@@ -190,6 +191,8 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
   #closePromise?: Promise<void>;
   #userIgnored?: MatchFunction;
   #realDirs: Map<string, string>;
+  #missingRealDirs: Map<string, string | undefined>;
+  #dirIgnored: Map<string, boolean>;
   #roots: Set<string>;
   #rootAncestors: Map<string, number>;
   #unwatchIgnored?: MatchFunction;
@@ -211,6 +214,8 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     this.#pathMutation = 0;
     this.#pathBarriers = new Map();
     this.#realDirs = new Map();
+    this.#missingRealDirs = new Map();
+    this.#dirIgnored = new Map();
     this.#roots = new Set();
     this.#rootAncestors = new Map();
     this.readyEmitted = false;
@@ -496,6 +501,8 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     this.streams.clear();
     this.reconciliation.clear();
     this.#realDirs.clear();
+    this.#missingRealDirs.clear();
+    this.#dirIgnored.clear();
 
     this.#closePromise = (async () => {
       const closerResults = await Promise.allSettled(closers);
@@ -579,47 +586,95 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
         const normalized = normalizeMatcher(matcher, cwd);
         return typeof normalized === 'string' ? { path: normalized, recursive: true } : normalized;
       });
-      const direct = compileMatchers(ignored);
+      const nonPathMatchers: Matcher[] = [];
       const pathMatchers: MatcherObject[] = [];
-      let hasCanonicalAliases = false;
+      const exactPaths = new Set<string>();
+      const recursiveMatchers: MatcherObject[] = [];
       for (const matcher of ignored) {
-        if (!isMatcherObject(matcher)) continue;
-        pathMatchers.push(matcher);
-        const canonicalPath = resolveCanonicalPath(matcher.path);
+        if (!isMatcherObject(matcher)) {
+          nonPathMatchers.push(matcher);
+          continue;
+        }
+        const trimmed =
+          sp.dirname(matcher.path) === matcher.path
+            ? matcher.path
+            : matcher.path.replace(/\/+$/, '');
+        const normalizedMatcher =
+          trimmed === matcher.path ? matcher : { path: trimmed, recursive: matcher.recursive };
+        pathMatchers.push(normalizedMatcher);
+        exactPaths.add(trimmed);
+        if (normalizedMatcher.recursive) recursiveMatchers.push(normalizedMatcher);
+        const canonicalPath = resolveCanonicalPath(trimmed);
         if (canonicalPath !== undefined) {
           const normalizedCanonical = normalizePath(canonicalPath);
-          if (normalizedCanonical !== matcher.path) {
-            hasCanonicalAliases = true;
-            pathMatchers.push({ path: normalizedCanonical, recursive: matcher.recursive });
+          const trimmedCanonical =
+            sp.dirname(normalizedCanonical) === normalizedCanonical
+              ? normalizedCanonical
+              : normalizedCanonical.replace(/\/+$/, '');
+          if (trimmedCanonical !== trimmed) {
+            const alias = { path: trimmedCanonical, recursive: normalizedMatcher.recursive };
+            pathMatchers.push(alias);
+            exactPaths.add(trimmedCanonical);
+            if (alias.recursive) recursiveMatchers.push(alias);
           }
         }
       }
-      const canonical = compileMatchers(pathMatchers);
+      const direct = nonPathMatchers.length > 0 ? compileMatchers(nonPathMatchers) : undefined;
+      const canonical = pathMatchers.length > 0 ? compileMatchers(pathMatchers) : undefined;
+      const recursiveCheck =
+        recursiveMatchers.length > 0 ? compileMatchers(recursiveMatchers) : undefined;
       this.#userIgnored = (candidate, candidateStats) => {
-        if (direct(candidate, candidateStats)) return true;
-        if (pathMatchers.length === 0) return false;
+        if (direct !== undefined && direct(candidate, candidateStats)) return true;
+        if (canonical === undefined) return false;
 
         const isCleanPosixAbsolute =
           !isWindows &&
-          candidate.charCodeAt(0) === 47 &&
           candidate.length > 1 &&
           candidate.charCodeAt(candidate.length - 1) !== 47 &&
-          !candidate.includes('//') &&
-          !candidate.includes('/.');
-        const isAbsoluteCandidate = isCleanPosixAbsolute || sp.isAbsolute(candidate);
+          isCleanPosixPath(candidate);
         const absoluteCandidate = isCleanPosixAbsolute ? candidate : sp.resolve(candidate);
-        if (
-          (!isAbsoluteCandidate ||
-            (!isCleanPosixAbsolute && (candidate.endsWith('/') || candidate.endsWith('\\')))) &&
-          canonical(absoluteCandidate, candidateStats)
-        ) {
-          return true;
+        const normalizedCandidate = isCleanPosixAbsolute
+          ? absoluteCandidate
+          : normalizePath(absoluteCandidate);
+
+        // O(1) hot path for regular files: check exact file path plus cached
+        // containing-directory ignore state (and realpath projection).
+        if (candidateStats?.isFile()) {
+          if (exactPaths.has(normalizedCandidate)) return true;
+          let dir: string;
+          let base: string;
+          if (isCleanPosixAbsolute) {
+            const slash = absoluteCandidate.lastIndexOf('/');
+            dir = slash <= 0 ? '/' : absoluteCandidate.slice(0, slash);
+            base = absoluteCandidate.slice(slash + 1);
+          } else {
+            dir = sp.dirname(absoluteCandidate);
+            base = sp.basename(absoluteCandidate);
+          }
+          const dirKey = !isWindows && !dir.includes('\\') ? dir : logicalPathKey(dir);
+          let dirIgnored = this.#dirIgnored.get(dirKey);
+          const realDir = this.realDirectory(dir, true);
+          if (dirIgnored === undefined) {
+            dirIgnored =
+              recursiveCheck !== undefined &&
+              (recursiveCheck(dir) ||
+                (realDir !== undefined && realDir !== dir && recursiveCheck(realDir)));
+            this.#dirIgnored.set(dirKey, dirIgnored);
+          }
+          if (dirIgnored) return true;
+          if (realDir === undefined || realDir === dir) return false;
+          const realFile = sp.join(realDir, base);
+          return exactPaths.has(isWindows ? normalizePath(realFile) : realFile);
         }
-        const realPath = this.canonicalCandidatePath(absoluteCandidate, candidateStats);
-        if (realPath === undefined) return false;
-        if (!hasCanonicalAliases && realPath === absoluteCandidate && isAbsoluteCandidate) {
-          return false;
-        }
+
+        if (canonical(normalizedCandidate, candidateStats)) return true;
+
+        const realPath = this.canonicalCandidatePath(
+          absoluteCandidate,
+          candidateStats,
+          isCleanPosixAbsolute
+        );
+        if (realPath === undefined || realPath === absoluteCandidate) return false;
         return canonical(realPath, candidateStats);
       };
     }
@@ -659,35 +714,58 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     }
   }
 
-  private canonicalCandidatePath(absoluteCandidate: Path, stats?: Stats): string | undefined {
+  private canonicalCandidatePath(
+    absoluteCandidate: Path,
+    stats?: Stats,
+    isCleanPosixAbsolute = false
+  ): string | undefined {
     if (this.options.followSymlinks && (stats === undefined || stats.isSymbolicLink())) {
       try {
         return realpathSync.native(absoluteCandidate);
       } catch {}
     } else if (stats?.isDirectory()) {
-      return this.realDirectory(absoluteCandidate);
+      return this.realDirectory(absoluteCandidate, false);
     }
     // Resolve the containing directory (memoized per directory) instead of the
     // path itself, so regular files stay O(1) and deleted files under symlinked
     // roots (e.g. macOS /var -> /private/var) still project correctly.
-    const dir = sp.dirname(absoluteCandidate);
-    const realDir = this.realDirectory(dir) ?? resolveCanonicalPath(dir);
+    let dir: string;
+    let base: string;
+    if (isCleanPosixAbsolute) {
+      const slash = absoluteCandidate.lastIndexOf('/');
+      dir = slash <= 0 ? '/' : absoluteCandidate.slice(0, slash);
+      base = absoluteCandidate.slice(slash + 1);
+    } else {
+      dir = sp.dirname(absoluteCandidate);
+      base = sp.basename(absoluteCandidate);
+    }
+    const realDir = this.realDirectory(dir, true);
     if (realDir === undefined) return;
-    return realDir === dir ? absoluteCandidate : sp.join(realDir, sp.basename(absoluteCandidate));
+    return realDir === dir ? absoluteCandidate : sp.join(realDir, base);
   }
 
-  private realDirectory(resolvedDirectory: string): string | undefined {
+  private realDirectory(resolvedDirectory: string, allowMissingCache: boolean): string | undefined {
     const key =
       !isWindows && !resolvedDirectory.includes('\\')
         ? resolvedDirectory
         : logicalPathKey(resolvedDirectory);
     const cached = this.#realDirs.get(key);
     if (cached !== undefined) return cached;
+    if (allowMissingCache && this.#missingRealDirs.has(key)) {
+      return this.#missingRealDirs.get(key);
+    }
     try {
       const realPath = realpathSync.native(resolvedDirectory);
       this.#realDirs.set(key, realPath);
+      this.#missingRealDirs.delete(key);
       return realPath;
-    } catch {}
+    } catch (error) {
+      if (allowMissingCache && isMissingError(error)) {
+        const fallback = resolveCanonicalPath(resolvedDirectory);
+        this.#missingRealDirs.set(key, fallback);
+        return fallback;
+      }
+    }
   }
 
   /** @internal */
@@ -827,10 +905,21 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     // Resolutions at or below a closed directory may be stale. Only directories
     // are cached, so file closes stay O(1). Deleting the current key while
     // iterating a Map is safe.
-    if (this.#realDirs.delete(logicalKey) || recursive) {
+    if (
+      this.#realDirs.delete(logicalKey) ||
+      this.#missingRealDirs.delete(logicalKey) ||
+      this.#dirIgnored.delete(logicalKey) ||
+      recursive
+    ) {
       const prefix = logicalKey.endsWith('/') ? logicalKey : `${logicalKey}/`;
       for (const key of this.#realDirs.keys()) {
         if (key.startsWith(prefix)) this.#realDirs.delete(key);
+      }
+      for (const key of this.#missingRealDirs.keys()) {
+        if (key.startsWith(prefix)) this.#missingRealDirs.delete(key);
+      }
+      for (const key of this.#dirIgnored.keys()) {
+        if (key.startsWith(prefix)) this.#dirIgnored.delete(key);
       }
     }
     if (recursive) {
