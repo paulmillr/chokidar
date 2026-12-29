@@ -1217,6 +1217,7 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
       const linkedFilePath = sp.join(linkedDir, 'change.txt');
       const watcher = cwatch(linkedDir, options);
       const spy = await aspy(watcher, EV.CHANGE);
+      await delay();
       await write(dpath('change.txt'), time());
       await waitFor([[spy, 1, [linkedFilePath]]]);
       ok(calledWith(spy, [linkedFilePath]));
