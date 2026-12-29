@@ -237,10 +237,13 @@ function withinWindow(
 /** A directory membership snapshot owned by one public watcher. */
 export class DirEntry {
   path: Path;
+  /** The directory as first referred to, which may be relative like the watched path. */
+  readonly spelled: Path;
   private readonly items: Set<Path> = new Set();
 
-  constructor(dir: Path) {
+  constructor(dir: Path, spelled: Path = dir) {
     this.path = dir;
+    this.spelled = spelled;
   }
 
   add(item: string): void {
@@ -288,7 +291,7 @@ export class TreeState {
     const key = logicalPathKey(dir);
     let entry = this.watched.get(key);
     if (!entry) {
-      entry = new DirEntry(dir);
+      entry = new DirEntry(dir, directory);
       this.watched.set(key, entry);
     }
     return entry;

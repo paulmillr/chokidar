@@ -500,6 +500,34 @@ export function registerV6Tests(context: TestHarness): void {
       equal((await lstat(renamedChild)).isFile(), true);
     });
 
+    for (const usePolling of [false, true]) {
+      it(`should report removed directories relative to a relative watch path (polling: ${usePolling})`, async () => {
+        const root = sp.join(context.currentDir, 'relative-removal');
+        const replaced = sp.join(root, 'replaced');
+        await mkdir(replaced, { recursive: true });
+        await write(sp.join(replaced, 'child.txt'), 'a');
+
+        const watchPath = sp.relative(process.cwd(), root);
+        const expectedReplaced = sp.join(watchPath, 'replaced');
+        const watcher = cwatch(watchPath, { usePolling, pollingInterval: 30, ignoreInitial: true });
+        const paths: string[] = [];
+        const unlinkDirSpy = createSpy<EmitArgs, void>();
+        watcher.on(EV.ALL, (_event, path) => paths.push(path)).on(EV.UNLINK_DIR, unlinkDirSpy);
+        await waitForWatcher(watcher);
+
+        rmSync(replaced, { recursive: true });
+        writeFileSync(replaced, 'b');
+        await waitFor([[unlinkDirSpy, 1, [expectedReplaced]]]);
+        await delay(100);
+
+        ok(paths.includes(expectedReplaced));
+        deepEqual(
+          paths.filter((path) => sp.isAbsolute(path)),
+          []
+        );
+      });
+    }
+
     it('should retain exact target fallbacks for explicitly watched macOS files', async () => {
       if (!isMacos) return true;
       const target = dpath('macos-followed-target.txt');
