@@ -605,14 +605,18 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
           candidate.charCodeAt(candidate.length - 1) !== 47 &&
           !candidate.includes('//') &&
           !candidate.includes('/.');
+        const isAbsoluteCandidate = isCleanPosixAbsolute || sp.isAbsolute(candidate);
         const absoluteCandidate = isCleanPosixAbsolute ? candidate : sp.resolve(candidate);
+        if (
+          (!isAbsoluteCandidate ||
+            (!isCleanPosixAbsolute && (candidate.endsWith('/') || candidate.endsWith('\\')))) &&
+          canonical(absoluteCandidate, candidateStats)
+        ) {
+          return true;
+        }
         const realPath = this.canonicalCandidatePath(absoluteCandidate, candidateStats);
         if (realPath === undefined) return false;
-        if (
-          !hasCanonicalAliases &&
-          realPath === absoluteCandidate &&
-          (isCleanPosixAbsolute || sp.isAbsolute(candidate))
-        ) {
+        if (!hasCanonicalAliases && realPath === absoluteCandidate && isAbsoluteCandidate) {
           return false;
         }
         return canonical(realPath, candidateStats);
