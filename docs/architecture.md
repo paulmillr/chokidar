@@ -54,7 +54,8 @@ test seam and is not packaged.
 - **Logical key** — `logicalPathKey(path)`: `path.resolve` with forward slashes, keeping the
   user's symlink spelling. Keys the tree, policy, closers, barriers, and queue.
 - **Backend resource key** — lexical `path.resolve`. Exact matches share one OS handle; nested
-  roots and symlink aliases do not. Poll resources are additionally keyed by `Scheduler`.
+  roots and symlink aliases do not. Poll resources are additionally keyed by `Scheduler` and
+  `followSymlinks`.
 - **Presentation path** — produced only at emit time (Windows normalization, optional `cwd`
   relativization). Never a map key.
 
@@ -96,8 +97,8 @@ falls back once that phase ends. A nameless recursive invalidation (for example 
 `ReadDirectoryChangesW` buffer overflow) rescans the whole tree: additions, confirmed removals, and
 files whose recorded stat fact changed.
 
-**Owned polling.** Polling never uses `fs.watchFile`: each watched path is a Chokidar-owned `stat`
-loop, shared per `(resource key, Scheduler)` at the fastest subscriber interval. A changed
+**Owned polling.** Each polling loop uses `stat` when following symlinks and `lstat` otherwise.
+Subscribers sharing a resource use the fastest requested interval. A changed
 directory is rechecked once 1000 ms later because some filesystems bump directory mtime before
 contents settle. Detection semantics are documented in `README.md`.
 
@@ -172,9 +173,10 @@ closed/path-generation check -> Windows/cwd presentation -> pending write bump
 ## Ignores, depth, and symlinks
 
 Ignore order: editor temp files (only when `atomic`) -> user matchers -> unwatch matchers. User
-path matchers are normalized against `cwd` and also matched against canonical real-path projections
-(resolving symlink targets when `followSymlinks` is enabled and caching directory resolutions) so
-symlinked roots, junctions, and links into ignored subtrees agree with their targets. Stats-aware
+path matchers are normalized against `cwd` and also matched against canonical real paths.
+Directory resolutions and matcher aliases are shared only within a synchronous batch of entries.
+An external symlink can change either path without notifying the watcher. Delayed file events
+recheck the original path before publication. Stats-aware
 matcher functions are called twice: without stats, then with. An unwatched path stays ignored until
 re-`add()`ed. Depth is counted in segments from the logical root.
 
