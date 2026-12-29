@@ -410,6 +410,44 @@ export function registerV6Tests(context: TestHarness): void {
       equal(internals(watcher).isIgnored(sp.join(root, '..legal-child')), true);
       equal(internals(watcher).isIgnored(sp.resolve(root, '..', 'outside')), false);
     });
+
+    it('should match canonical symlink targets and descendants for string path ignores', async () => {
+      const secretDir = dpath('secret');
+      const nestedDir = sp.join(secretDir, 'nested');
+      const secretFile = sp.join(secretDir, 'key.txt');
+      const publicDir = dpath('public');
+      const dirLink = sp.join(publicDir, 'dir-link');
+      const nestedLink = sp.join(publicDir, 'nested-link');
+      const fileLink = sp.join(publicDir, 'file-link');
+      await mkdir(nestedDir, { recursive: true });
+      await mkdir(publicDir, { recursive: true });
+      await write(secretFile, 'secret');
+      await symlink(secretDir, dirLink, isWindows ? 'junction' : 'dir');
+      await symlink(nestedDir, nestedLink, isWindows ? 'junction' : 'dir');
+      if (!isWindows) await symlink(secretFile, fileLink);
+
+      const trailingSlashWatcher = new chokidar.FSWatcher({
+        ignored: `${secretDir}${sp.sep}`,
+      });
+      const unfollowedWatcher = new chokidar.FSWatcher({
+        ignored: secretDir,
+        followSymlinks: false,
+      });
+      WATCHERS.push(trailingSlashWatcher, unfollowedWatcher);
+
+      const linkStats = await lstat(dirLink);
+      equal(internals(trailingSlashWatcher).isIgnored(secretDir), true);
+      equal(internals(trailingSlashWatcher).isIgnored(secretFile), true);
+      equal(internals(trailingSlashWatcher).isIgnored(dirLink), true);
+      equal(internals(trailingSlashWatcher).isIgnored(dirLink, linkStats), true);
+      equal(internals(trailingSlashWatcher).isIgnored(sp.join(dirLink, 'key.txt')), true);
+      equal(internals(trailingSlashWatcher).isIgnored(nestedLink), true);
+      if (!isWindows) {
+        equal(internals(trailingSlashWatcher).isIgnored(fileLink, await lstat(fileLink)), true);
+        equal(internals(unfollowedWatcher).isIgnored(dirLink, linkStats), false);
+      }
+      equal(internals(trailingSlashWatcher).isIgnored(dpath('secret-sibling')), false);
+    });
   });
 
   describe('platform regressions', () => {

@@ -24,6 +24,7 @@ import {
   isWindows,
   logicalPathKey,
   type Matcher,
+  type MatcherObject,
   type MatchFunction,
   normalizeMatcher,
   normalizePath,
@@ -62,6 +63,23 @@ function* ancestorKeys(path: Path): Generator<string> {
   let current = sp.resolve(path);
   for (let parent = sp.dirname(current); parent !== current; parent = sp.dirname(parent)) {
     yield logicalPathKey(parent);
+    current = parent;
+  }
+}
+
+function resolveCanonicalPath(path: string): string | undefined {
+  let current = sp.resolve(path);
+  const suffix: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync.native(current);
+      return suffix.length === 0 ? real : sp.join(real, ...suffix.reverse());
+    } catch (error) {
+      if (!isMissingError(error)) return;
+    }
+    const parent = sp.dirname(current);
+    if (parent === current) return;
+    suffix.push(sp.basename(current));
     current = parent;
   }
 }
@@ -165,7 +183,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
   #pathBarriers: Map<string, number>;
   #closePromise?: Promise<void>;
   #userIgnored?: MatchFunction;
-  #realDirs: Map<string, string | undefined>;
+  #realDirs: Map<string, string>;
   #roots: Set<string>;
   #rootAncestors: Map<string, number>;
   #unwatchIgnored?: MatchFunction;
@@ -544,32 +562,48 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
       const { cwd } = this.options;
       const ign = this.options.ignored;
 
-      const ignored = (ign || []).map((matcher) => normalizeMatcher(matcher, cwd));
+      const ignored = (ign || []).map((matcher) => {
+        const normalized = normalizeMatcher(matcher, cwd);
+        return typeof normalized === 'string' ? { path: normalized, recursive: true } : normalized;
+      });
       const direct = compileMatchers(ignored);
-      const pathMatchers = ignored.filter(
-        (matcher) => typeof matcher === 'string' || isMatcherObject(matcher)
-      );
+      const pathMatchers: MatcherObject[] = [];
+      let hasCanonicalAliases = false;
+      for (const matcher of ignored) {
+        if (!isMatcherObject(matcher)) continue;
+        pathMatchers.push(matcher);
+        const canonicalPath = resolveCanonicalPath(matcher.path);
+        if (canonicalPath !== undefined) {
+          const normalizedCanonical = normalizePath(canonicalPath);
+          if (normalizedCanonical !== matcher.path) {
+            hasCanonicalAliases = true;
+            pathMatchers.push({ path: normalizedCanonical, recursive: matcher.recursive });
+          }
+        }
+      }
       const canonical = compileMatchers(pathMatchers);
       this.#userIgnored = (candidate, candidateStats) => {
         if (direct(candidate, candidateStats)) return true;
-        if (isWindows || pathMatchers.length === 0) return false;
+        if (pathMatchers.length === 0) return false;
 
-        // macOS commonly exposes /var through the /private/var symlink. Resolve
-        // the containing directory (memoized per directory) instead of the
-        // path itself, so files that no longer exist still project correctly.
-        const absoluteCandidate = sp.resolve(candidate);
-        let realPath: string | undefined;
-        if (candidateStats?.isDirectory()) {
-          realPath = this.realDirectory(absoluteCandidate);
-        } else {
-          const realDir = this.realDirectory(sp.dirname(absoluteCandidate));
-          if (realDir !== undefined) realPath = sp.join(realDir, sp.basename(absoluteCandidate));
+        const isCleanPosixAbsolute =
+          !isWindows &&
+          candidate.charCodeAt(0) === 47 &&
+          candidate.length > 1 &&
+          candidate.charCodeAt(candidate.length - 1) !== 47 &&
+          !candidate.includes('//') &&
+          !candidate.includes('/.');
+        const absoluteCandidate = isCleanPosixAbsolute ? candidate : sp.resolve(candidate);
+        const realPath = this.canonicalCandidatePath(absoluteCandidate, candidateStats);
+        if (realPath === undefined) return false;
+        if (
+          !hasCanonicalAliases &&
+          realPath === absoluteCandidate &&
+          (isCleanPosixAbsolute || sp.isAbsolute(candidate))
+        ) {
+          return false;
         }
-        return (
-          realPath !== undefined &&
-          realPath !== absoluteCandidate &&
-          canonical(realPath, candidateStats)
-        );
+        return canonical(realPath, candidateStats);
       };
     }
     // Directories above a watched path stay watchable, so a missing path can be
@@ -608,15 +642,35 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     }
   }
 
-  private realDirectory(directory: string): string | undefined {
-    const key = logicalPathKey(directory);
-    if (this.#realDirs.has(key)) return this.#realDirs.get(key);
-    let realPath: string | undefined;
+  private canonicalCandidatePath(absoluteCandidate: Path, stats?: Stats): string | undefined {
+    if (this.options.followSymlinks && (stats === undefined || stats.isSymbolicLink())) {
+      try {
+        return realpathSync.native(absoluteCandidate);
+      } catch {}
+    } else if (stats?.isDirectory()) {
+      return this.realDirectory(absoluteCandidate);
+    }
+    // Resolve the containing directory (memoized per directory) instead of the
+    // path itself, so regular files stay O(1) and deleted files under symlinked
+    // roots (e.g. macOS /var -> /private/var) still project correctly.
+    const dir = sp.dirname(absoluteCandidate);
+    const realDir = this.realDirectory(dir) ?? resolveCanonicalPath(dir);
+    if (realDir === undefined) return;
+    return realDir === dir ? absoluteCandidate : sp.join(realDir, sp.basename(absoluteCandidate));
+  }
+
+  private realDirectory(resolvedDirectory: string): string | undefined {
+    const key =
+      !isWindows && !resolvedDirectory.includes('\\')
+        ? resolvedDirectory
+        : logicalPathKey(resolvedDirectory);
+    const cached = this.#realDirs.get(key);
+    if (cached !== undefined) return cached;
     try {
-      realPath = realpathSync.native(directory);
+      const realPath = realpathSync.native(resolvedDirectory);
+      this.#realDirs.set(key, realPath);
+      return realPath;
     } catch {}
-    this.#realDirs.set(key, realPath);
-    return realPath;
   }
 
   /** @internal */

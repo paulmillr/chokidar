@@ -1584,6 +1584,157 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
           await unlink(alias);
         }
       });
+      it('should ignore a symlink pointing to an ignored directory', async () => {
+        const secretDir = dpath('secret');
+        const secretFile = sp.join(secretDir, 'key.txt');
+        const publicDir = dpath('public');
+        const publicFile = sp.join(publicDir, 'a.txt');
+        const linkDir = sp.join(publicDir, 'link');
+        const linkedSecretFile = sp.join(linkDir, 'key.txt');
+        options.ignored = secretDir;
+        await mkdir(secretDir);
+        await mkdir(publicDir);
+        await write(secretFile, 'secret');
+        await write(publicFile, 'public');
+        await symlink(secretDir, linkDir, isWindows ? 'junction' : 'dir');
+
+        const watcher = cwatch(currentDir, options);
+        const spy = await aspy(watcher, EV.ALL);
+
+        await write(secretFile, time());
+        await write(sp.join(secretDir, 'new.txt'), 'added');
+        await delay(300);
+
+        ok(calledWith(spy, [EV.ADD, publicFile]));
+        equal(calledWith(spy, [EV.ADD_DIR, secretDir]), false);
+        equal(calledWith(spy, [EV.ADD_DIR, linkDir]), false);
+        equal(calledWith(spy, [EV.ADD, secretFile]), false);
+        equal(calledWith(spy, [EV.ADD, linkedSecretFile]), false);
+        equal(calledWith(spy, [EV.CHANGE, linkedSecretFile]), false);
+        equal(calledWith(spy, [EV.ADD, sp.join(linkDir, 'new.txt')]), false);
+      });
+      it('should ignore symlinks pointing inside an ignored directory', async () => {
+        const secretDir = dpath('secret');
+        const nestedDir = sp.join(secretDir, 'nested');
+        const secretFile = sp.join(secretDir, 'key.txt');
+        const deepFile = sp.join(nestedDir, 'deep.txt');
+        const publicDir = dpath('public');
+        const publicFile = sp.join(publicDir, 'a.txt');
+        const subLink = sp.join(publicDir, 'sub-link');
+        const fileLink = sp.join(publicDir, 'file-link');
+        options.ignored = secretDir;
+        await mkdir(nestedDir, { recursive: true });
+        await mkdir(publicDir);
+        await write(secretFile, 'secret');
+        await write(deepFile, 'deep');
+        await write(publicFile, 'public');
+        await symlink(nestedDir, subLink, isWindows ? 'junction' : 'dir');
+        if (!isWindows) await symlink(secretFile, fileLink);
+
+        const watcher = cwatch(currentDir, options);
+        const spy = await aspy(watcher, EV.ALL);
+
+        await write(secretFile, time());
+        await write(deepFile, time());
+        await delay(300);
+
+        ok(calledWith(spy, [EV.ADD, publicFile]));
+        equal(calledWith(spy, [EV.ADD_DIR, subLink]), false);
+        equal(calledWith(spy, [EV.ADD, sp.join(subLink, 'deep.txt')]), false);
+        equal(calledWith(spy, [EV.CHANGE, sp.join(subLink, 'deep.txt')]), false);
+        equal(calledWith(spy, [EV.ADD, fileLink]), false);
+        equal(calledWith(spy, [EV.CHANGE, fileLink]), false);
+      });
+      it('should ignore symlinks to an ignored directory created or retargeted at runtime', async () => {
+        const secretDir = dpath('secret');
+        const secretFile = sp.join(secretDir, 'key.txt');
+        const allowedDir = dpath('allowed');
+        const allowedFile = sp.join(allowedDir, 'ok.txt');
+        const publicDir = dpath('public');
+        const lateLink = sp.join(publicDir, 'late-link');
+        const swapLink = sp.join(publicDir, 'swap');
+        options.ignored = secretDir;
+        await mkdir(secretDir);
+        await mkdir(allowedDir);
+        await mkdir(publicDir);
+        await write(secretFile, 'secret');
+        await write(allowedFile, 'ok');
+        await symlink(allowedDir, swapLink, isWindows ? 'junction' : 'dir');
+
+        const watcher = cwatch(currentDir, options);
+        const spy = await aspy(watcher, EV.ALL);
+        ok(calledWith(spy, [EV.ADD_DIR, swapLink]));
+        ok(calledWith(spy, [EV.ADD, sp.join(swapLink, 'ok.txt')]));
+
+        await symlink(secretDir, lateLink, isWindows ? 'junction' : 'dir');
+        if (isWindows) {
+          await rmr(swapLink);
+          await symlink(secretDir, swapLink, 'junction');
+        } else {
+          const tempLink = sp.join(publicDir, 'tmp-swap');
+          await symlink(secretDir, tempLink, 'dir');
+          await rename(tempLink, swapLink);
+        }
+        await delay(options.usePolling ? 400 : 150);
+        await write(secretFile, time());
+        await write(sp.join(secretDir, 'new.txt'), 'secret-new');
+        await delay(options.usePolling ? 400 : 200);
+
+        equal(calledWith(spy, [EV.ADD_DIR, lateLink]), false);
+        equal(calledWith(spy, [EV.ADD, sp.join(lateLink, 'key.txt')]), false);
+        equal(calledWith(spy, [EV.ADD, sp.join(swapLink, 'key.txt')]), false);
+        equal(calledWith(spy, [EV.CHANGE, sp.join(swapLink, 'key.txt')]), false);
+        equal(calledWith(spy, [EV.ADD, sp.join(swapLink, 'new.txt')]), false);
+      });
+      it('should ignore a symlink to an ignored directory when ignored uses a symlinked path', async () => {
+        if (isWindows) return;
+        const alias = `${currentDir}-alias`;
+        const secretDir = dpath('secret');
+        const secretFile = sp.join(secretDir, 'key.txt');
+        const publicDir = dpath('public');
+        const linkDir = sp.join(publicDir, 'link');
+        await mkdir(secretDir);
+        await mkdir(publicDir);
+        await write(secretFile, 'secret');
+        await symlink(currentDir, alias, 'dir');
+        await symlink(secretDir, linkDir, 'dir');
+        options.ignored = sp.join(alias, 'secret');
+        let watcher: chokidar.FSWatcher | undefined;
+        try {
+          watcher = cwatch(currentDir, options);
+          const spy = await aspy(watcher, EV.ALL);
+
+          await write(secretFile, time());
+          await delay(300);
+          equal(calledWith(spy, [EV.ADD_DIR, secretDir]), false);
+          equal(calledWith(spy, [EV.ADD_DIR, linkDir]), false);
+          equal(calledWith(spy, [EV.ADD, sp.join(linkDir, 'key.txt')]), false);
+          equal(calledWith(spy, [EV.CHANGE, sp.join(linkDir, 'key.txt')]), false);
+        } finally {
+          await watcher?.close();
+          await unlink(alias);
+        }
+      });
+      it('should watch unfollowed symlink entries without descending when followSymlinks is false', async () => {
+        if (isWindows) return;
+        const secretDir = dpath('secret');
+        const secretFile = sp.join(secretDir, 'key.txt');
+        const publicDir = dpath('public');
+        const linkDir = sp.join(publicDir, 'link');
+        options.ignored = secretDir;
+        options.followSymlinks = false;
+        await mkdir(secretDir);
+        await mkdir(publicDir);
+        await write(secretFile, 'secret');
+        await symlink(secretDir, linkDir, 'dir');
+
+        const watcher = cwatch(currentDir, options);
+        const spy = await aspy(watcher, EV.ALL);
+
+        ok(calledWith(spy, [EV.ADD, linkDir]));
+        equal(calledWith(spy, [EV.ADD_DIR, linkDir]), false);
+        equal(calledWith(spy, [EV.ADD, sp.join(linkDir, 'key.txt')]), false);
+      });
       it('should ignore contents of relative dir with cwd set', async () => {
         const testDir = dpath('subdir');
         const testFile = sp.join(testDir, 'add.txt');

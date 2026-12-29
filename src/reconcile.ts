@@ -711,8 +711,8 @@ export class ObservationEngine {
     const path = sp.join(directory, item);
     if (!this.isHelperActive(wh, path)) return;
     try {
-      await lstat(path);
-      return;
+      const stats = await lstat(path);
+      if (!this.fsw.isIgnored(path, stats)) return;
     } catch (error) {
       if (!isMissingError(error)) return;
     }
@@ -839,6 +839,15 @@ export class ObservationEngine {
     return this.fsw.isIgnored(candidate, stats);
   }
 
+  private removeIgnoredCandidate(root: string, candidate: string): void {
+    if (candidate === root) return;
+    const parentPath = sp.dirname(candidate);
+    const item = sp.basename(candidate);
+    if (this.fsw.tree.peekDirectory(parentPath)?.has(item)) {
+      this.fsw.removePath(parentPath, item);
+    }
+  }
+
   private async highestMissingPath(root: string, candidate: string): Promise<string> {
     let missing = candidate;
     let ancestor = sp.dirname(candidate);
@@ -889,7 +898,10 @@ export class ObservationEngine {
     const depth = baseDepth + this.candidateDepth(root, candidate);
     const maxDepth = fsw.options.depth;
     if (maxDepth !== undefined && depth > maxDepth + 1) return;
-    if (this.candidateIgnored(root, candidate)) return;
+    if (this.candidateIgnored(root, candidate)) {
+      this.removeIgnoredCandidate(root, candidate);
+      return;
+    }
 
     let stats: Stats;
     try {
@@ -936,10 +948,9 @@ export class ObservationEngine {
       return;
     }
 
-    if (
-      !this.isHelperActive(rootHelper, candidate) ||
-      this.candidateIgnored(root, candidate, stats)
-    ) {
+    if (!this.isHelperActive(rootHelper, candidate)) return;
+    if (this.candidateIgnored(root, candidate, stats)) {
+      this.removeIgnoredCandidate(root, candidate);
       return;
     }
 
@@ -1456,6 +1467,10 @@ export class ObservationEngine {
       ): Promise<void> => {
         if (!active || !this.isHelperActive(wh, dirPath)) return;
         if (this.fsw.options.backendCapabilities.polling && !currentStats) {
+          removeObserved(dirPath);
+          return;
+        }
+        if (!target && this.fsw.isIgnored(dirPath)) {
           removeObserved(dirPath);
           return;
         }

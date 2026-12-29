@@ -149,6 +149,14 @@ const BACK_SLASH_RE = /\\/g;
 const DOUBLE_SLASH_RE = /\/\//g;
 export function normalizePath(path: Path): Path {
   if (typeof path !== 'string') throw new TypeError('string expected');
+  if (
+    path.charCodeAt(0) === 47 &&
+    !path.includes('\\') &&
+    !path.includes('//') &&
+    !path.includes('/.')
+  ) {
+    return path;
+  }
   const unix = path.replace(BACK_SLASH_RE, '/');
   const unc = unix.startsWith('//');
   let normalized = sp.normalize(unix).replace(BACK_SLASH_RE, '/').replace(DOUBLE_SLASH_RE, '/');
@@ -206,18 +214,29 @@ function compileMatcher(matcher: Matcher): MatchFunction {
     };
   }
   if (isMatcherObject(matcher)) {
-    return (candidate) =>
-      matcher.path === candidate ||
-      Boolean(matcher.recursive && isStrictlyInside(matcher.path, candidate));
+    if (!matcher.recursive) {
+      return (candidate) => matcher.path === candidate;
+    }
+    const root =
+      sp.dirname(matcher.path) === matcher.path ? matcher.path : matcher.path.replace(/\/+$/, '');
+    const prefix = root.endsWith('/') ? root : `${root}/`;
+    const rootIsAbsolute = sp.isAbsolute(root);
+    return (candidate) => {
+      if (candidate === root || candidate.startsWith(prefix)) return true;
+      return rootIsAbsolute && !sp.isAbsolute(candidate) && isSameOrInside(root, candidate);
+    };
   }
   return () => false;
 }
 export function compileMatchers(matchers: readonly Matcher[]): MatchFunction {
   const patterns = matchers.map(compileMatcher);
+  if (patterns.length === 0) return () => false;
   return (candidate: string, stats?: Stats): boolean => {
-    if (patterns.length === 0) return false;
     const normalized = normalizePath(candidate);
-    return patterns.some((pattern) => pattern(normalized, stats));
+    for (let i = 0; i < patterns.length; i++) {
+      if (patterns[i](normalized, stats)) return true;
+    }
+    return false;
   };
 }
 export function normalizeMatcher(matcher: Matcher, cwd: string = process.cwd()): Matcher {

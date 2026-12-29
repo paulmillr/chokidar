@@ -170,10 +170,11 @@ closed/path-generation check -> Windows/cwd presentation -> pending write bump
 ## Ignores, depth, and symlinks
 
 Ignore order: editor temp files (only when `atomic`) -> user matchers -> unwatch matchers. User
-path matchers are normalized against `cwd` and, on non-Windows, also matched against a cached
-realpath projection so `/var` and `/private/var` agree on macOS. Stats-aware matcher functions are
-called twice: without stats, then with. An unwatched path stays ignored until re-`add()`ed. Depth
-is counted in segments from the logical root.
+path matchers are normalized against `cwd` and also matched against canonical real-path projections
+(resolving symlink targets when `followSymlinks` is enabled and caching directory resolutions) so
+symlinked roots, junctions, and links into ignored subtrees agree with their targets. Stats-aware
+matcher functions are called twice: without stats, then with. An unwatched path stays ignored until
+re-`add()`ed. Depth is counted in segments from the logical root.
 
 Symlinks start with `lstat`. With `followSymlinks: false` the link is a leaf and retargeting emits
 `change`. With following on, the logical spelling is kept while a realpath ancestry set breaks
