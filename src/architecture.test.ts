@@ -65,6 +65,20 @@ export function registerArchitectureTests(reportTestFailure: (error: unknown) =>
       equal(normalizePath('//server/share/folder'), '//server/share/folder');
     });
 
+    it('normalizes current-directory spellings without rewriting literal backslashes in WatchHelper', () => {
+      equal(normalizePath('./'), '.');
+      equal(normalizePath('.\\'), '.');
+      equal(normalizePath('././'), '.');
+      equal(normalizePath('folder/../'), '.');
+      equal(normalizePath('folder/'), 'folder/');
+      equal(normalizePath('../'), '../');
+      equal(normalizePath('/'), '/');
+
+      const context = { capturePathGeneration: () => 0, isntIgnored: () => true };
+      equal(new WatchHelper('./.\\../neighbor.txt', true, context).watchPath, '.\\../neighbor.txt');
+      equal(new WatchHelper('.\\', true, context).watchPath !== '.', true);
+    });
+
     it('keeps native observations local while preserving traversal state', () => {
       const helper = new WatchHelper('/watch-root', true, {
         capturePathGeneration: () => 7,

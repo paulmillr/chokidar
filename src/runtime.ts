@@ -161,7 +161,7 @@ export function normalizePath(path: Path): Path {
   const unc = unix.startsWith('//');
   let normalized = sp.normalize(unix).replace(BACK_SLASH_RE, '/').replace(DOUBLE_SLASH_RE, '/');
   if (unc && !normalized.startsWith('//')) normalized = `/${normalized}`;
-  return normalized;
+  return normalized === './' ? '.' : normalized;
 }
 export type StatIdentity = { size: number; mtimeMs: number; ino: number };
 /**
