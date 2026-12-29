@@ -55,6 +55,8 @@ jobs:
         run: npm pack --dry-run
       - name: Run watcher tests
         run: npm test
+      - name: Test benchmark comparison
+        run: node benchmark/compare.test.mjs
       - name: Run backend parity benchmark smoke test
         if: matrix.node != '26'
         env:
@@ -65,3 +67,42 @@ jobs:
           CHOKIDAR_BENCH_LATENCY_SAMPLES: 3
           CHOKIDAR_BENCH_BURST_FILES: 5
         run: npm run benchmark -- 20
+      - name: Check out scan baseline
+        if: github.event_name == 'pull_request' && matrix.node != '26'
+        id: scan-base
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .benchmark-base
+          persist-credentials: false
+      - name: Check out scan candidate
+        if: github.event_name == 'pull_request' && matrix.node != '26'
+        id: scan-head
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .benchmark-head
+          persist-credentials: false
+      - name: Build scan revisions
+        if: github.event_name == 'pull_request' && matrix.node != '26' && steps.scan-base.outcome == 'success' && steps.scan-head.outcome == 'success'
+        id: scan-build
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          for revision in .benchmark-base .benchmark-head; do
+            (cd "$revision" && npm ci && npm run build) || exit 1
+          done
+      - name: Report scan comparison
+        if: github.event_name == 'pull_request' && matrix.node != '26'
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CHOKIDAR_BENCH_PREPARED: ${{ steps.scan-build.outcome == 'success' }}
+        shell: bash
+        run: node benchmark/bench.mjs --compare .benchmark-base/index.js "$BASE_SHA" .benchmark-head/index.js "$HEAD_SHA"
