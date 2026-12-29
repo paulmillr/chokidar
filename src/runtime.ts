@@ -215,20 +215,34 @@ const STATS_NUMBER_FIELDS = [
   'size',
   'blocks',
 ] as const;
+const STATS_TIME_FIELDS = ['atime', 'mtime', 'ctime', 'birthtime'] as const;
+const HAS_STATS_DATE_GETTERS =
+  typeof Object.getOwnPropertyDescriptor(Stats.prototype, 'mtime')?.get === 'function';
 /**
  * The number `fs.Stats` that listeners and ignore predicates are typed to receive.
  * readdirp returns BigIntStats on Windows; everything else is passed through.
- * Date fields stay lazy via `Stats.prototype` getters with zero eager allocations.
+ * Date fields stay lazy via `Stats.prototype` getters on Node 22+ and match Node 20's
+ * own Date properties where `Stats.prototype` has no getters.
  */
 export function numberStats(stats: Stats): Stats {
   if (typeof stats.mtimeMs !== 'bigint') return stats;
   const big = stats as unknown as BigIntStats;
-  const result = Object.create(Stats.prototype) as Record<string, number>;
+  const result = Object.create(Stats.prototype) as Record<string, unknown>;
   for (const field of STATS_NUMBER_FIELDS) result[field] = Number(big[field]);
-  result.atimeMs = nsToMs(big.atimeNs);
-  result.mtimeMs = nsToMs(big.mtimeNs);
-  result.ctimeMs = nsToMs(big.ctimeNs);
-  result.birthtimeMs = nsToMs(big.birthtimeNs);
+  const atimeMs = nsToMs(big.atimeNs);
+  const mtimeMs = nsToMs(big.mtimeNs);
+  const ctimeMs = nsToMs(big.ctimeNs);
+  const birthtimeMs = nsToMs(big.birthtimeNs);
+  result.atimeMs = atimeMs;
+  result.mtimeMs = mtimeMs;
+  result.ctimeMs = ctimeMs;
+  result.birthtimeMs = birthtimeMs;
+  if (!HAS_STATS_DATE_GETTERS) {
+    const times = [atimeMs, mtimeMs, ctimeMs, birthtimeMs];
+    for (let i = 0; i < STATS_TIME_FIELDS.length; i++) {
+      result[STATS_TIME_FIELDS[i]] = new Date(Math.round(times[i]));
+    }
+  }
   return result as unknown as Stats;
 }
 export function logicalPathKey(path: Path): LogicalPathKey {

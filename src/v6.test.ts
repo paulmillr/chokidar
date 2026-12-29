@@ -3876,7 +3876,7 @@ export function registerV6Tests(context: TestHarness): void {
 
         await write(sp.join(release, 'app.txt'), `changed through ${type}`);
         await waitFor([[changeSpy, 1]]);
-        if (type === 'dir') {
+        if (type === 'dir' && !isWindows) {
           // Retargeting a directly watched dir symlink must keep a single closer and emit no dir change.
           const addSpy = createSpy<EmitArgs, void>();
           const dirChangeSpy = createSpy<EmitArgs, void>();

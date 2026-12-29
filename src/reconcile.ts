@@ -1167,6 +1167,13 @@ export class ObservationEngine {
 
     if (!tracked) {
       await this.addPathOnce(candidate, false, helper(), depth);
+    } else if (fsw.tree.watched.has(logicalPathKey(candidate))) {
+      // A tracked directory was replaced by a file before its removal callback ran.
+      const isRoot = fsw.isRoot(candidate);
+      fsw.removePath(parentPath, item, true);
+      if (!isRoot && this.isHelperActive(rootHelper, candidate)) {
+        await this.addPathOnce(candidate, false, helper(), depth);
+      }
     } else if (!fsw.tree.isDuplicateObservation(candidate, stats, trigger)) {
       fsw.emitEvent(EV.CHANGE, candidate, stats);
     }
