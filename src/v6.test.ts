@@ -3241,6 +3241,38 @@ export function registerV6Tests(context: TestHarness): void {
       }
     });
 
+    it('should report writes to listed files whose callbacks overflowed', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('tracked.txt');
+      await write(file, 'one');
+      const listeners = new Map<string, WatchListener<string>>();
+      // Windows hands the factory the native (realpath) spelling.
+      const nativeKey = (path: string) => realpathSync.native(path);
+      backendTesting.setNativeWatchFactory((path, _options, listener) => {
+        listeners.set(nativeKey(path), listener);
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const changeSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.CHANGE, changeSpy).on(EV.ADD, () => {
+        writeFileSync(file, 'rewritten');
+        const listener = listeners.get(nativeKey(context.currentDir))!;
+        for (let index = 0; index <= 1024; index++) listener('rename', `ghost-${index}.txt`);
+      });
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+
+        ok(calledWith(changeSpy, [sp.resolve(file)]) || calledWith(changeSpy, [file]));
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
     if (canUseRecursiveWatch) {
       it('should subscribe nested directories after a recursive handle falls back', async () => {
         await mkdir(dpath('nested/deeper'), { recursive: true });

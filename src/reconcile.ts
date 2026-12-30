@@ -594,7 +594,8 @@ export class ObservationEngine {
     wh: WatchHelper,
     target: Path | undefined,
     dir: Path,
-    depth: number
+    depth: number,
+    listed?: Map<string, Stats>
   ): Promise<void> | undefined {
     if (!this.isHelperActive(wh, directory)) return;
     // Normalize the directory name on Windows
@@ -620,8 +621,13 @@ export class ObservationEngine {
 
       const shouldAdd = item === target || (!target && !previous.has(item));
       if (target === undefined && !stats.isSymbolicLink() && !stats.isDirectory()) {
-        if (!shouldAdd) return;
         path = sp.join(dir, sp.relative(dir, path));
+        const before = listed?.get(path);
+        listed?.set(path, stats);
+        if (before && (before.size !== stats.size || before.mtimeMs !== stats.mtimeMs)) {
+          this.fsw.emitEvent(EV.CHANGE, path, stats);
+        }
+        if (!shouldAdd) return;
         const closer = this.handleFile(
           path,
           stats,
@@ -1431,6 +1437,12 @@ export class ObservationEngine {
       const replayCreates = new Set<string>();
       let initializing = !target;
       let active = true;
+      // Stats of the files listed while initializing: a re-listing after a
+      // buffer overflow compares with them to report the dropped writes.
+      // Polled files report their own writes.
+      const listed = this.fsw.options.backendCapabilities.polling
+        ? undefined
+        : new Map<string, Stats>();
       // FSEvents can drop the first callbacks after a stream starts while later
       // ones arrive, so the first live callback also rescans the directory.
       let rescanOnFirstCallback = isMacos && !target;
@@ -1484,7 +1496,8 @@ export class ObservationEngine {
           }
         }
 
-        await this.readDirectory(dirPath, false, wh, target, dir, depth);
+        const snapshot = initializing ? listed : undefined;
+        await this.readDirectory(dirPath, false, wh, target, dir, depth, snapshot);
       };
       const reconcile = (
         candidate: string,
@@ -1544,7 +1557,7 @@ export class ObservationEngine {
       }
 
       if (!target) {
-        await this.readDirectory(dir, initialAdd, wh, target, dir, depth);
+        await this.readDirectory(dir, initialAdd, wh, target, dir, depth, listed);
         let index = 0;
         while (!this.fsw.closed) {
           if (buffered.overflow) {
@@ -1582,6 +1595,7 @@ export class ObservationEngine {
           );
         }
         buffered.clear();
+        listed?.clear();
         replayCreates.forEach((path) => this.fsw.tree.clearInitialCreate(path));
         initializing = false;
       }
