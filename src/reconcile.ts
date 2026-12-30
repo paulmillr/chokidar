@@ -1067,10 +1067,16 @@ export class ObservationEngine {
 
     if (stats.isSymbolicLink()) {
       if (!fsw.options.followSymlinks) {
-        let target: string | boolean = true;
+        let target: string;
         try {
           target = await readlink(candidate);
-        } catch {}
+        } catch (error) {
+          if (!isMissingError(error) && this.isHelperActive(rootHelper, candidate)) {
+            this.reportError(error);
+          }
+          return;
+        }
+        if (!this.isHelperActive(rootHelper, candidate)) return;
         if (!tracked) parent.add(item);
         fsw.tree.symlinkPaths.set(logicalPathKey(candidate), target);
         if (!tracked || !fsw.tree.isDuplicateObservation(candidate, stats, trigger)) {

@@ -2648,6 +2648,133 @@ export function registerV6Tests(context: TestHarness): void {
       ok(calledWith(spy, [removed]));
     });
 
+    it('should ignore a symlink removed before readlink when followSymlinks is false', async () => {
+      const root = sp.resolve(context.currentDir);
+      const target = dpath('symlink-target.txt');
+      const link = dpath('vanished-link');
+      await mkdir(root, { recursive: true });
+      await write(target, 'target');
+      await symlink(target, link);
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const helper = internals(watcher).createHelper(root);
+      const addSpy = createSpy<EmitArgs, void>();
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ADD, addSpy);
+      watcher.on(EV.ERROR, errorSpy);
+      const originalIsIgnored = watcher.isIgnored.bind(watcher);
+      let intercepted = false;
+      watcher.isIgnored = (path, stats) => {
+        if (!intercepted && path === link && stats?.isSymbolicLink()) {
+          intercepted = true;
+          unlinkSync(link);
+          return false;
+        }
+        return originalIsIgnored(path, stats);
+      };
+
+      await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: root as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.basename(link),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      await internals(watcher).drainTasks();
+
+      equal(intercepted, true);
+      equal(addSpy.callCount, 0);
+      equal(errorSpy.callCount, 0);
+      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), false);
+      equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
+    });
+
+    it('should report non-missing readlink errors without tracking the symlink', async () => {
+      const root = sp.resolve(context.currentDir);
+      const target = dpath('symlink-target-einval.txt');
+      const link = dpath('replaced-link');
+      await mkdir(root, { recursive: true });
+      await write(target, 'target');
+      await symlink(target, link);
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const helper = internals(watcher).createHelper(root);
+      const addSpy = createSpy<EmitArgs, void>();
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ADD, addSpy);
+      watcher.on(EV.ERROR, errorSpy);
+      const originalIsIgnored = watcher.isIgnored.bind(watcher);
+      let intercepted = false;
+      watcher.isIgnored = (path, stats) => {
+        if (!intercepted && path === link && stats?.isSymbolicLink()) {
+          intercepted = true;
+          unlinkSync(link);
+          writeFileSync(link, 'regular');
+          return false;
+        }
+        return originalIsIgnored(path, stats);
+      };
+
+      await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: root as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.basename(link),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      await internals(watcher).drainTasks();
+
+      equal(intercepted, true);
+      equal(addSpy.callCount, 0);
+      equal(errorSpy.callCount, 1);
+      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), false);
+      equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
+    });
+
+    it('should ignore a symlink unwatched before readlink completes when followSymlinks is false', async () => {
+      const root = sp.resolve(context.currentDir);
+      const target = dpath('symlink-target-unwatch.txt');
+      const link = dpath('unwatched-link');
+      await mkdir(root, { recursive: true });
+      await write(target, 'target');
+      await symlink(target, link);
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const helper = internals(watcher).createHelper(root);
+      const addSpy = createSpy<EmitArgs, void>();
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ADD, addSpy);
+      watcher.on(EV.ERROR, errorSpy);
+      const originalIsIgnored = watcher.isIgnored.bind(watcher);
+      let intercepted = false;
+      watcher.isIgnored = (path, stats) => {
+        if (!intercepted && path === link && stats?.isSymbolicLink()) {
+          intercepted = true;
+          watcher.unwatch(link);
+          return false;
+        }
+        return originalIsIgnored(path, stats);
+      };
+
+      await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: root as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.basename(link),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      await internals(watcher).drainTasks();
+
+      equal(intercepted, true);
+      equal(addSpy.callCount, 0);
+      equal(errorSpy.callCount, 0);
+      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), false);
+      equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
+    });
+
     if (!isIBMi) {
       it('should preserve relative presentation paths in recursive mode', async () => {
         const relativeRoot = sp.relative(process.cwd(), context.currentDir);
