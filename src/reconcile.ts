@@ -14,6 +14,7 @@ import {
   type BackendResourceKey,
   type BackendSubscription,
   type BackendTrigger,
+  errorCode,
   EVENTS,
   type FSWInstanceOptions,
   isMacos,
@@ -25,6 +26,7 @@ import {
   numberStats,
   type Path,
   type SchedulerTimer,
+  type StatIdentity,
   statIdentity,
 } from './runtime.js';
 import { type DirEntry, resolveRecursiveCandidate, type WatcherContext } from './tree.js';
@@ -57,6 +59,116 @@ async function isReadable(path: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+// A link can become a regular entry between lstat and readlink. Confirm that
+// transition once, without retrying indefinitely or swallowing other errors.
+async function readLinkOrReplacement(path: string): Promise<string | Stats> {
+  try {
+    return await readlink(path);
+  } catch (error) {
+    if (errorCode(error) !== 'EINVAL') throw error;
+    const current = await lstat(path);
+    if (current.isSymbolicLink()) throw error;
+    return current;
+  }
+}
+
+/**
+ * Compact per-directory file identity snapshot used only while initializing.
+ * Initial scans append raw fields into a Float64Array (zero per-file objects or
+ * Map hashing, independent of listener-visible Stats); only an overflow rescan
+ * materializes a Map for lookup and pruning.
+ */
+export class ListedFileSnapshots {
+  private names: string[] = [];
+  private values?: Float64Array;
+  private count = 0;
+  private map?: Map<string, StatIdentity>;
+
+  isEmpty(): boolean {
+    return this.map ? this.map.size === 0 : this.count === 0;
+  }
+
+  append(item: string, stats: Stats): void {
+    const { size, mtimeMs, ino, mode } = statIdentity(stats);
+    const index = this.count;
+    const offset = index * 4;
+    let values = this.values;
+    if (!values) {
+      values = new Float64Array(64);
+      this.values = values;
+    } else if (offset >= values.length) {
+      const next = new Float64Array(values.length * 2);
+      next.set(values);
+      values = next;
+      this.values = values;
+    }
+    this.names.push(item);
+    values[offset] = size;
+    values[offset + 1] = mtimeMs;
+    values[offset + 2] = ino;
+    values[offset + 3] = mode;
+    this.count = index + 1;
+  }
+
+  prepareRescan(): void {
+    if (this.map) return;
+    const map = new Map<string, StatIdentity>();
+    const values = this.values;
+    if (values) {
+      for (let index = 0; index < this.count; index++) {
+        const offset = index * 4;
+        map.set(this.names[index], {
+          size: values[offset],
+          mtimeMs: values[offset + 1],
+          ino: values[offset + 2],
+          mode: values[offset + 3],
+        });
+      }
+    }
+    this.names.length = 0;
+    this.values = undefined;
+    this.count = 0;
+    this.map = map;
+  }
+
+  update(
+    item: string,
+    size: number,
+    mtimeMs: number,
+    ino: number,
+    mode: number
+  ): StatIdentity | undefined {
+    const map = this.map!;
+    const before = map.get(item);
+    map.set(item, { size, mtimeMs, ino, mode });
+    return before;
+  }
+
+  delete(item: string): void {
+    this.map?.delete(item);
+  }
+
+  prune(current: Set<string>): void {
+    const map = this.map;
+    if (!map) return;
+    for (const item of map.keys()) {
+      if (!current.has(item)) map.delete(item);
+    }
+  }
+
+  keys(): IterableIterator<string> {
+    return this.map ? this.map.keys() : this.names.values();
+  }
+
+  clear(): void {
+    this.names.length = 0;
+    this.values = undefined;
+    this.count = 0;
+    this.map?.clear();
+    this.map = undefined;
   }
 }
 
@@ -573,16 +685,25 @@ export class ObservationEngine {
 
     if (!this.fsw.options.followSymlinks) {
       // watch symlink directly (don't follow) and detect changes
-      let linkPath;
+      let linkPath: string | Stats;
       try {
-        linkPath = await readlink(path);
+        linkPath = await readLinkOrReplacement(path);
       } catch (error) {
-        if (!isMissingError(error)) this.reportError(error);
+        if (!isMissingError(error) && (!wh || this.isHelperActive(wh, path)))
+          this.reportError(error);
         return true;
       }
 
       if (this.fsw.closed || (wh && !this.isHelperActive(wh, path))) {
         return true;
+      }
+      if (typeof linkPath !== 'string') {
+        // Let the scanner add the replacement with fresh stats and filters.
+        // Removing a directly watched path already schedules its re-add.
+        if (!dir.has(item)) return false;
+        const isRoot = this.fsw.isRoot(path);
+        this.fsw.removePath(directory, item);
+        return isRoot;
       }
       if (dir.has(item)) {
         if (this.fsw.tree.symlinkPaths.get(full) !== linkPath) {
@@ -621,7 +742,7 @@ export class ObservationEngine {
     target: Path | undefined,
     dir: Path,
     depth: number,
-    listed?: Map<string, Stats>
+    listed?: ListedFileSnapshots
   ): Promise<void> | undefined {
     if (!this.isHelperActive(wh, directory)) return;
     // Normalize the directory name on Windows
@@ -630,6 +751,8 @@ export class ObservationEngine {
     const directoryKey = logicalPathKey(directory);
     const previous = this.fsw.tree.getDirectory(wh.watchPath);
     const current = new Set<string>();
+    const rescan = listed !== undefined && !listed.isEmpty();
+    if (rescan) listed.prepareRescan();
 
     const stream = this.fsw.createScanStream(directory, {
       // Only a requested child may reach user predicates in a targeted scan.
@@ -659,30 +782,29 @@ export class ObservationEngine {
       if (replacedFile) this.fsw.removePath(directory, item);
       const shouldAdd = replacedFile || target !== undefined || !previous.has(item);
       if (target === undefined && !stats.isSymbolicLink() && !stats.isDirectory()) {
-        if (!shouldAdd) {
-          if (listed !== undefined) {
-            const before = listed.get(item);
-            listed.set(item, stats);
-            if (before !== undefined) {
-              const previousIdentity = statIdentity(before);
-              const currentIdentity = statIdentity(stats);
-              if (
-                previousIdentity.size !== currentIdentity.size ||
-                previousIdentity.mtimeMs !== currentIdentity.mtimeMs ||
-                previousIdentity.ino !== currentIdentity.ino ||
-                previousIdentity.mode !== currentIdentity.mode
-              ) {
-                path = sp.join(dir, sp.relative(dir, path));
-                if (!this.fsw.tree.matchesObserved(path, stats)) {
-                  this.fsw.tree.recordObserved(path, stats, 'change', undefined, false, true);
-                  this.fsw.emitEvent(EV.CHANGE, path, stats);
-                }
+        if (listed) {
+          if (rescan) {
+            const { size, mtimeMs, ino, mode } = statIdentity(stats);
+            const before = listed.update(item, size, mtimeMs, ino, mode);
+            if (
+              !shouldAdd &&
+              before &&
+              (before.size !== size ||
+                before.mtimeMs !== mtimeMs ||
+                before.ino !== ino ||
+                before.mode !== mode)
+            ) {
+              path = sp.join(dir, sp.relative(dir, path));
+              if (!this.fsw.tree.matchesObserved(path, stats)) {
+                this.fsw.tree.recordObserved(path, stats, 'change', undefined, false, true);
+                this.fsw.emitEvent(EV.CHANGE, path, stats);
               }
             }
+          } else {
+            listed.append(item, stats);
           }
-          return;
         }
-        listed?.set(item, stats);
+        if (!shouldAdd) return;
         path = sp.join(dir, sp.relative(dir, path));
         const closer = this.handleFile(
           path,
@@ -699,6 +821,7 @@ export class ObservationEngine {
         return;
       }
 
+      if (rescan) listed.delete(item);
       return (async () => {
         if (
           stats.isSymbolicLink() &&
@@ -711,7 +834,7 @@ export class ObservationEngine {
         // Files that present in current directory snapshot
         // but absent in previous are added to watch list and
         // emit `add` event.
-        if (shouldAdd) {
+        if (shouldAdd || !previous.has(item)) {
           // ensure relativeness of path is preserved in case of watcher reuse
           path = sp.join(dir, sp.relative(dir, path));
 
@@ -721,6 +844,9 @@ export class ObservationEngine {
     });
 
     return scan.then(async ({ complete, error, failures }) => {
+      // Repeated overflows reuse this snapshot. Retain only the latest listing,
+      // independently of whether a missing entry can be removed from the tree.
+      if (rescan) listed.prune(current);
       failures.forEach(this.reportError);
 
       if (error) {
@@ -1090,18 +1216,18 @@ export class ObservationEngine {
     }
     const tracked = parent.has(item);
 
-    if (stats.isSymbolicLink()) {
-      if (!fsw.options.followSymlinks) {
-        let target: string;
-        try {
-          target = await readlink(candidate);
-        } catch (error) {
-          if (!isMissingError(error) && this.isHelperActive(rootHelper, candidate)) {
-            this.reportError(error);
-          }
-          return;
-        }
+    if (stats.isSymbolicLink() && !fsw.options.followSymlinks) {
+      let target: string | Stats;
+      try {
+        target = await readLinkOrReplacement(candidate);
+      } catch (error) {
         if (!this.isHelperActive(rootHelper, candidate)) return;
+        if (!isMissingError(error)) this.reportError(error);
+        else if (tracked) fsw.removePath(parentPath, item);
+        return;
+      }
+      if (!this.isHelperActive(rootHelper, candidate)) return;
+      if (typeof target === 'string') {
         if (!tracked) parent.add(item);
         fsw.tree.symlinkPaths.set(logicalPathKey(candidate), target);
         if (!tracked || !fsw.tree.isDuplicateObservation(candidate, stats, trigger)) {
@@ -1110,7 +1236,16 @@ export class ObservationEngine {
         if (!tracked) fsw.tree.recordObserved(candidate, stats, 'add', trigger);
         return;
       }
+      // Reapply stat predicates and use the normal file or directory transition.
+      stats = target;
+      fsw.tree.symlinkPaths.delete(logicalPathKey(candidate));
+      if (this.candidateIgnored(root, candidate, stats)) {
+        this.removeIgnoredCandidate(root, candidate);
+        return;
+      }
+    }
 
+    if (stats.isSymbolicLink()) {
       const logicalKey = logicalPathKey(candidate);
       const previousTarget = fsw.tree.symlinkPaths.get(logicalKey);
       let currentTarget: string | undefined;
@@ -1569,11 +1704,13 @@ export class ObservationEngine {
       const replayCreates = new Set<string>();
       let initializing = !target;
       let active = true;
-      // Stats of the files listed while initializing: a re-listing after a
+      // Identities of the files listed while initializing: a re-listing after a
       // buffer overflow compares with them to report dropped writes.
       // Polled files report their own writes.
-      let listed: Map<string, Stats> | undefined =
-        !target && !this.fsw.options.backendCapabilities.polling ? new Map() : undefined;
+      let listed: ListedFileSnapshots | undefined =
+        !target && !this.fsw.options.backendCapabilities.polling
+          ? new ListedFileSnapshots()
+          : undefined;
       // FSEvents can drop the first callbacks after a stream starts while later
       // ones arrive, so the first live callback also rescans the directory.
       let rescanOnFirstCallback = isMacos && !target;
@@ -1879,7 +2016,7 @@ export class ObservationEngine {
 
     // evaluate what is at the path we're being asked to watch
     try {
-      const linkStats = await lstat(wh.watchPath);
+      let linkStats = await lstat(wh.watchPath);
       if (!this.isHelperActive(wh)) {
         return 'complete';
       }
@@ -1888,6 +2025,16 @@ export class ObservationEngine {
       }
 
       const follow = this.fsw.options.followSymlinks;
+      let linkTarget: string | undefined;
+      if (!follow && linkStats.isSymbolicLink()) {
+        const result = await readLinkOrReplacement(wh.watchPath);
+        if (!this.isHelperActive(wh)) return 'complete';
+        if (typeof result === 'string') linkTarget = result;
+        else {
+          linkStats = result;
+          if (this.fsw.isIgnored(wh.watchPath, linkStats)) return 'complete';
+        }
+      }
       const isSymbolicLink = linkStats.isSymbolicLink();
       const stats = isSymbolicLink && follow ? await stat(wh.watchPath) : linkStats;
       const followedTarget = isSymbolicLink && follow ? await fsrealpath(path) : undefined;
@@ -1958,8 +2105,7 @@ export class ObservationEngine {
             await Promise.allSettled([directoryCloser?.(), parentCloser?.()]);
           };
         }
-      } else if (isSymbolicLink && !follow) {
-        const linkTarget = await readlink(path);
+      } else if (linkTarget !== undefined) {
         const retainsNativeFact =
           !this.fsw.options.backendCapabilities.polling && !wh.recursiveRoot && !priorWh;
         const fileCloser = this.handleFile(

@@ -28,6 +28,7 @@ import * as sp from 'node:path';
 import type { EmitArgs, FSWatcherEventMap, Scheduler, SchedulerTimer } from './index.js';
 
 import * as chokidar from './index.js';
+import { ListedFileSnapshots } from './reconcile.js';
 import {
   type BackendResourceKey,
   EVENTS as EV,
@@ -2690,7 +2691,7 @@ export function registerV6Tests(context: TestHarness): void {
       equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
     });
 
-    it('should report non-missing readlink errors without tracking the symlink', async () => {
+    it('should observe a regular file that replaces a symlink before readlink', async () => {
       const root = sp.resolve(context.currentDir);
       const target = dpath('symlink-target-einval.txt');
       const link = dpath('replaced-link');
@@ -2727,10 +2728,77 @@ export function registerV6Tests(context: TestHarness): void {
       await internals(watcher).drainTasks();
 
       equal(intercepted, true);
-      equal(addSpy.callCount, 0);
-      equal(errorSpy.callCount, 1);
-      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), false);
+      equal(errorSpy.callCount, 0);
+      equal(addSpy.callCount, 1);
+      equal(addSpy.calls[0][0], link);
+      ok(addSpy.calls[0][1]?.isFile());
+      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), true);
       equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
+    });
+
+    for (const direct of [true, false]) {
+      it(`should recheck replacements during initial readlink (direct: ${direct})`, async () => {
+        const root = dpath('initial-readlink');
+        const link = sp.join(root, 'link');
+        await mkdir(root, { recursive: true });
+        await symlink('target', link, 'file');
+        let replaced = false;
+        const watcher = cwatch(direct ? link : root, {
+          backend: 'native',
+          followSymlinks: false,
+          ignored: (_path, stats) => {
+            if (!replaced && stats?.isSymbolicLink()) {
+              replaced = true;
+              unlinkSync(link);
+              writeFileSync(link, 'replacement');
+            }
+            return !!stats?.isFile();
+          },
+        });
+        const added = createSpy<EmitArgs, void>();
+        watcher.on(EV.ADD, added);
+        await waitForWatcher(watcher);
+        equal(replaced, true);
+        equal(added.callCount, 0);
+        equal(internals(watcher).directoryEntry(root).has('link'), false);
+        equal(internals(watcher).symlinkPaths.has(logicalPathKey(link)), false);
+      });
+    }
+
+    it('should discard tracked link metadata when readlink races with replacement', async () => {
+      const root = sp.resolve(context.currentDir);
+      const link = dpath('tracked-link');
+      await mkdir(root, { recursive: true });
+      await symlink('target.txt', link, 'file');
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      const notify = (sequence: number) =>
+        state.handler.reconcileNativeTrigger(root, helper, {
+          kind: 'native',
+          resource: root as BackendResourceKey,
+          rawEvent: 'rename',
+          relativePath: sp.basename(link),
+          sequence,
+          observedAt: Date.now(),
+        });
+      await notify(1);
+      ok(state.symlinkPaths.has(logicalPathKey(link)));
+      const changed = createSpy<EmitArgs, void>();
+      watcher.on(EV.CHANGE, changed);
+      const original = watcher.isIgnored.bind(watcher);
+      watcher.isIgnored = (path, stats) => {
+        if (path === link && stats?.isSymbolicLink()) {
+          unlinkSync(link);
+          writeFileSync(link, 'replacement');
+        }
+        return original(path, stats);
+      };
+      await notify(2);
+      equal(state.symlinkPaths.has(logicalPathKey(link)), false);
+      equal(changed.callCount, 1);
+      ok(changed.calls[0][1]?.isFile());
     });
 
     it('should ignore a symlink unwatched before readlink completes when followSymlinks is false', async () => {
@@ -4247,6 +4315,23 @@ export function registerV6Tests(context: TestHarness): void {
       } finally {
         await watcher.close();
         backendTesting.setNativeWatchFactory();
+      }
+    });
+
+    it('should keep only the current file snapshots across overflow rescans', async () => {
+      const root = dpath('overflow-rescans');
+      await mkdir(root, { recursive: true });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      const listed = new ListedFileSnapshots();
+      for (let i = 0; i < 5; i++) {
+        if (i) await unlink(sp.join(root, `file-${i - 1}`));
+        const name = `file-${i}`;
+        await write(sp.join(root, name), 'file');
+        await state.handler.readDirectory(root, i === 0, helper, undefined, root, 0, listed);
+        deepEqual([...listed.keys()], [name]);
       }
     });
 
