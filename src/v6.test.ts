@@ -4250,6 +4250,135 @@ export function registerV6Tests(context: TestHarness): void {
       }
     });
 
+    it('should report writes to listed files whose callbacks overflowed', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('tracked.txt');
+      await write(file, 'one');
+      const listeners = new Map<string, WatchListener<string>>();
+      // Windows hands the factory the native (realpath) spelling.
+      const nativeKey = (path: string) => realpathSync.native(path);
+      backendTesting.setNativeWatchFactory((path, _options, listener) => {
+        listeners.set(nativeKey(path), listener);
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const changeSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.CHANGE, changeSpy).on(EV.ADD, (path) => {
+        if (sp.resolve(path) !== sp.resolve(file)) return;
+        writeFileSync(file, 'rewritten');
+        const listener = listeners.get(nativeKey(context.currentDir))!;
+        for (let index = 0; index <= 1024; index++) listener('rename', `ghost-${index}.txt`);
+      });
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+
+        ok(calledWith(changeSpy, [sp.resolve(file)]) || calledWith(changeSpy, [file]));
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
+    it('should not emit a spurious change when a file is deleted and recreated across buffer overflows', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('tracked.txt');
+      await write(file, 'one');
+      const listeners = new Map<string, WatchListener<string>>();
+      const nativeKey = (path: string) => realpathSync.native(path);
+      backendTesting.setNativeWatchFactory((path, _options, listener) => {
+        listeners.set(nativeKey(path), listener);
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const isTarget = (path: string) => sp.resolve(path) === sp.resolve(file);
+      let adds = 0;
+      let unlinks = 0;
+      let changes = 0;
+      const overflow = () => {
+        const listener = listeners.get(nativeKey(context.currentDir))!;
+        for (let index = 0; index <= 1024; index++) listener('rename', `ghost-${index}.txt`);
+      };
+      watcher
+        .on(EV.ADD, (path) => {
+          if (!isTarget(path)) return;
+          if (++adds === 1) {
+            unlinkSync(file);
+            overflow();
+          }
+        })
+        .on(EV.UNLINK, (path) => {
+          if (!isTarget(path)) return;
+          unlinks++;
+          writeFileSync(file, 'recreated-with-longer-content');
+          overflow();
+        })
+        .on(EV.CHANGE, (path) => {
+          if (isTarget(path)) changes++;
+        });
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+
+        equal(adds, 2);
+        equal(unlinks, 1);
+        equal(changes, 0);
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
+    it('should not duplicate a change already replayed before a subsequent buffer overflow', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('tracked.txt');
+      await write(file, 'one');
+      const listeners = new Map<string, WatchListener<string>>();
+      const nativeKey = (path: string) => realpathSync.native(path);
+      backendTesting.setNativeWatchFactory((path, _options, listener) => {
+        listeners.set(nativeKey(path), listener);
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const isTarget = (path: string) => sp.resolve(path) === sp.resolve(file);
+      let changes = 0;
+      let overflowed = false;
+      watcher
+        .on(EV.ADD, (path) => {
+          if (!isTarget(path)) return;
+          writeFileSync(file, 'rewritten');
+          const listener = listeners.get(nativeKey(context.currentDir))!;
+          listener('change', sp.basename(file));
+        })
+        .on(EV.CHANGE, (path) => {
+          if (!isTarget(path)) return;
+          changes++;
+          if (!overflowed) {
+            overflowed = true;
+            const listener = listeners.get(nativeKey(context.currentDir))!;
+            for (let index = 0; index <= 1024; index++) listener('rename', `ghost-${index}.txt`);
+          }
+        });
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+
+        equal(changes, 1);
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
     if (canUseRecursiveWatch) {
       it('should subscribe nested directories after a recursive handle falls back', async () => {
         await mkdir(dpath('nested/deeper'), { recursive: true });

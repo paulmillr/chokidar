@@ -375,6 +375,11 @@ export class TreeState {
     );
   }
 
+  /** True when `stats` matches the last recorded fact for `path`. */
+  matchesObserved(path: Path, stats: Stats): boolean {
+    return sameStatFact(this.observed.get(logicalPathKey(path)), stats);
+  }
+
   /** True when `stats` no longer matches a recorded fact of the same kind. */
   changedSinceObserved(path: Path, stats: Stats): boolean {
     const previous = this.observed.get(logicalPathKey(path));

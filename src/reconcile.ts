@@ -25,6 +25,7 @@ import {
   numberStats,
   type Path,
   type SchedulerTimer,
+  statIdentity,
 } from './runtime.js';
 import { type DirEntry, resolveRecursiveCandidate, type WatcherContext } from './tree.js';
 
@@ -619,7 +620,8 @@ export class ObservationEngine {
     wh: WatchHelper,
     target: Path | undefined,
     dir: Path,
-    depth: number
+    depth: number,
+    listed?: Map<string, Stats>
   ): Promise<void> | undefined {
     if (!this.isHelperActive(wh, directory)) return;
     // Normalize the directory name on Windows
@@ -657,7 +659,30 @@ export class ObservationEngine {
       if (replacedFile) this.fsw.removePath(directory, item);
       const shouldAdd = replacedFile || target !== undefined || !previous.has(item);
       if (target === undefined && !stats.isSymbolicLink() && !stats.isDirectory()) {
-        if (!shouldAdd) return;
+        if (!shouldAdd) {
+          if (listed !== undefined) {
+            const before = listed.get(item);
+            listed.set(item, stats);
+            if (before !== undefined) {
+              const previousIdentity = statIdentity(before);
+              const currentIdentity = statIdentity(stats);
+              if (
+                previousIdentity.size !== currentIdentity.size ||
+                previousIdentity.mtimeMs !== currentIdentity.mtimeMs ||
+                previousIdentity.ino !== currentIdentity.ino ||
+                previousIdentity.mode !== currentIdentity.mode
+              ) {
+                path = sp.join(dir, sp.relative(dir, path));
+                if (!this.fsw.tree.matchesObserved(path, stats)) {
+                  this.fsw.tree.recordObserved(path, stats, 'change', undefined, false, true);
+                  this.fsw.emitEvent(EV.CHANGE, path, stats);
+                }
+              }
+            }
+          }
+          return;
+        }
+        listed?.set(item, stats);
         path = sp.join(dir, sp.relative(dir, path));
         const closer = this.handleFile(
           path,
@@ -1544,6 +1569,11 @@ export class ObservationEngine {
       const replayCreates = new Set<string>();
       let initializing = !target;
       let active = true;
+      // Stats of the files listed while initializing: a re-listing after a
+      // buffer overflow compares with them to report dropped writes.
+      // Polled files report their own writes.
+      let listed: Map<string, Stats> | undefined =
+        !target && !this.fsw.options.backendCapabilities.polling ? new Map() : undefined;
       // FSEvents can drop the first callbacks after a stream starts while later
       // ones arrive, so the first live callback also rescans the directory.
       let rescanOnFirstCallback = isMacos && !target;
@@ -1601,7 +1631,15 @@ export class ObservationEngine {
           }
         }
 
-        await this.readDirectory(dirPath, false, wh, target, dir, depth);
+        await this.readDirectory(
+          dirPath,
+          false,
+          wh,
+          target,
+          dir,
+          depth,
+          initializing ? listed : undefined
+        );
       };
       const reconcile = (
         candidate: string,
@@ -1697,46 +1735,51 @@ export class ObservationEngine {
       }
 
       if (!target) {
-        await this.readDirectory(dir, initialAdd, wh, target, dir, depth);
-        let index = 0;
-        while (!this.fsw.closed) {
-          if (buffered.overflow) {
-            // Triggers arriving during the bulk rescan are buffered again and
-            // replayed after it instead of being discarded with this overflow.
-            const overflow = buffered.overflow;
-            buffered.clear();
-            index = 0;
-            await observeDirectory(dir, overflow.stats, overflow.trigger);
-            continue;
+        try {
+          await this.readDirectory(dir, initialAdd, wh, target, dir, depth, listed);
+          let index = 0;
+          while (!this.fsw.closed) {
+            if (buffered.overflow) {
+              // Triggers arriving during the bulk rescan are buffered again and
+              // replayed after it instead of being discarded with this overflow.
+              const overflow = buffered.overflow;
+              buffered.clear();
+              index = 0;
+              await observeDirectory(dir, overflow.stats, overflow.trigger);
+              continue;
+            }
+            if (index >= buffered.entries.length) break;
+            const event = buffered.entries[index++];
+            if (
+              event.trigger.kind === 'native' &&
+              event.trigger.rawEvent === 'rename' &&
+              event.path !== dir &&
+              this.fsw.tree.getDirectory(sp.dirname(event.path)).has(sp.basename(event.path))
+            ) {
+              this.fsw.tree.markInitialCreate(event.path);
+              replayCreates.add(event.path);
+            }
+            await this.reconcileBackendTrigger(
+              dir,
+              true,
+              event.trigger,
+              () => {
+                if (event.trigger.kind === 'native' && !target) {
+                  return this.reconcileNativeTrigger(dir, wh, event.trigger, event.path, depth);
+                }
+                return observeDirectory(dir, event.stats, event.trigger);
+              },
+              () => active && this.isHelperActive(wh, event.path),
+              false
+            );
           }
-          if (index >= buffered.entries.length) break;
-          const event = buffered.entries[index++];
-          if (
-            event.trigger.kind === 'native' &&
-            event.trigger.rawEvent === 'rename' &&
-            event.path !== dir &&
-            this.fsw.tree.getDirectory(sp.dirname(event.path)).has(sp.basename(event.path))
-          ) {
-            this.fsw.tree.markInitialCreate(event.path);
-            replayCreates.add(event.path);
-          }
-          await this.reconcileBackendTrigger(
-            dir,
-            true,
-            event.trigger,
-            () => {
-              if (event.trigger.kind === 'native' && !target) {
-                return this.reconcileNativeTrigger(dir, wh, event.trigger, event.path, depth);
-              }
-              return observeDirectory(dir, event.stats, event.trigger);
-            },
-            () => active && this.isHelperActive(wh, event.path),
-            false
-          );
+        } finally {
+          buffered.clear();
+          listed?.clear();
+          listed = undefined;
+          replayCreates.forEach((path) => this.fsw.tree.clearInitialCreate(path));
+          initializing = false;
         }
-        buffered.clear();
-        replayCreates.forEach((path) => this.fsw.tree.clearInitialCreate(path));
-        initializing = false;
       }
       if (!this.isHelperActive(wh, dir)) {
         active = false;
