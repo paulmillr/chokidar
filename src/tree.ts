@@ -1,6 +1,6 @@
 import type { Stats } from 'node:fs';
 import * as sp from 'node:path';
-import type { ReaddirpOptions, ReaddirpStream } from 'readdirp';
+import type { EntryInfo, ReaddirpOptions, ReaddirpStream } from 'readdirp';
 import type { EventPolicy } from './policy.js';
 import type { Scheduler } from './runtime.js';
 import {
@@ -274,6 +274,8 @@ export class DirEntry {
   }
 }
 
+const MAX_SYMLINK_TARGET_ALIASES = 4;
+
 /**
  * Per-watcher filesystem truth. Backends never mutate this object directly;
  * scanner and reconciliation stages commit observations through it.
@@ -285,6 +287,8 @@ export class TreeState {
   /** Transient guard preventing concurrent scans from following the same symlink twice. */
   readonly resolvingSymlinks: Set<Path> = new Set();
   readonly recursiveRoots: Set<string> = new Set();
+  private readonly followedSymlinkTargets: Map<string, Set<string>> = new Map();
+  private readonly followedSymlinkTargetByPath: Map<string, string> = new Map();
   private readonly observesNative: () => boolean;
 
   constructor(observesNative: () => boolean) {
@@ -423,17 +427,77 @@ export class TreeState {
     return duplicate;
   }
 
+  /**
+   * Bounds repeated symlink expansions into the same canonical directory target so
+   * acyclic symlink DAGs stay linear in real directories instead of blowing up
+   * exponentially. Top-level aliases allow up to `MAX_SYMLINK_TARGET_ALIASES`;
+   * once traversal has already crossed a symlink, each target expands at most once.
+   */
+  canFollowSymlinkTarget(targetKey: string, logicalKey: string, nested: boolean): boolean {
+    const aliases = this.followedSymlinkTargets.get(targetKey);
+    if (!aliases || aliases.has(logicalKey)) return true;
+    const limit = nested ? 1 : MAX_SYMLINK_TARGET_ALIASES;
+    return aliases.size < limit;
+  }
+
+  registerFollowedSymlinkTarget(targetKey: string, logicalKey: string): void {
+    this.unregisterFollowedSymlink(logicalKey);
+    let aliases = this.followedSymlinkTargets.get(targetKey);
+    if (!aliases) {
+      aliases = new Set();
+      this.followedSymlinkTargets.set(targetKey, aliases);
+    }
+    aliases.add(logicalKey);
+    this.followedSymlinkTargetByPath.set(logicalKey, targetKey);
+  }
+
+  unregisterFollowedSymlink(logicalKey: string): void {
+    const targetKey = this.followedSymlinkTargetByPath.get(logicalKey);
+    if (targetKey === undefined) return;
+    this.followedSymlinkTargetByPath.delete(logicalKey);
+    const aliases = this.followedSymlinkTargets.get(targetKey);
+    if (aliases) {
+      aliases.delete(logicalKey);
+      if (aliases.size === 0) this.followedSymlinkTargets.delete(targetKey);
+    }
+  }
+
+  /** Atomically clears all symlink tracking state for one logical path. */
+  deleteSymlink(logicalKey: string): void {
+    this.symlinkPaths.delete(logicalKey);
+    this.resolvingSymlinks.delete(logicalKey);
+    this.unregisterFollowedSymlink(logicalKey);
+  }
+
+  /** Atomically clears all symlink tracking state matching `predicate`. */
+  deleteSymlinksWhere(predicate: (logicalKey: string) => boolean): void {
+    for (const key of this.symlinkPaths.keys()) {
+      if (predicate(key)) this.symlinkPaths.delete(key);
+    }
+    for (const key of this.resolvingSymlinks) {
+      if (predicate(key)) this.resolvingSymlinks.delete(key);
+    }
+    for (const key of [...this.followedSymlinkTargetByPath.keys()]) {
+      if (predicate(key)) this.unregisterFollowedSymlink(key);
+    }
+  }
+
   dispose(): void {
     this.watched.forEach((entry) => entry.dispose());
     this.watched.clear();
     this.observed.clear();
     this.symlinkPaths.clear();
     this.resolvingSymlinks.clear();
+    this.followedSymlinkTargets.clear();
+    this.followedSymlinkTargetByPath.clear();
     this.recursiveRoots.clear();
   }
 }
 
 export type PathCloser = () => void | Promise<void>;
+export type ScanStreamOptions = Partial<ReaddirpOptions> & {
+  preFilter?: (entry: EntryInfo) => boolean;
+};
 
 /**
  * The private port used by filesystem orchestration. It prevents a backend or
@@ -455,11 +519,12 @@ export interface WatcherContext {
   emitEvent(event: EventName, path: Path, stats?: Stats): Promise<void>;
   createHelper(path: Path): WatchHelper;
   handleError(error: unknown): void;
+  hasStatIgnored(): boolean;
   isIgnored(path: Path, stats?: Stats): boolean;
   isPathGenerationActive(path: Path, generation: number): boolean;
   isRoot(path: Path): boolean;
   isUnwatched(path: Path): boolean;
-  createScanStream(root: Path, options?: Partial<ReaddirpOptions>): ReaddirpStream | undefined;
+  createScanStream(root: Path, options?: ScanStreamOptions): ReaddirpStream | undefined;
   removePath(directory: string, item: string, isDirectory?: boolean): void;
   rewatchMissingPath(path: Path): void;
 }

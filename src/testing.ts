@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import type { ReaddirpOptions, ReaddirpStream } from 'readdirp';
+import type { ReaddirpStream } from 'readdirp';
 import type { NativeWatchFactory, RecursiveWatchFactory } from './backend.js';
 import {
   failNativeWatch,
@@ -27,6 +27,7 @@ import type {
   LifecycleState,
   ObservedPathFact,
   ReconciliationQueue,
+  ScanStreamOptions,
   TreeState,
 } from './tree.js';
 
@@ -68,7 +69,7 @@ export type WatcherInternals = {
   ): void;
   addPathCloser(path: Path, closer: () => void | Promise<void>): void;
   removePath(directory: string, item: string, isDirectory?: boolean): void;
-  createScanStream(root: Path, options?: Partial<ReaddirpOptions>): ReaddirpStream | undefined;
+  createScanStream(root: Path, options?: ScanStreamOptions): ReaddirpStream | undefined;
   walkMissingRoot(path: string): Promise<number>;
   recordObserved(
     path: Path,
@@ -180,10 +181,8 @@ export function inspectWatcher(watcher: FSWatcher): WatcherInternals {
       internal.addPathCloser(path, closer),
     removePath: (directory: string, item: string, isDirectory?: boolean): void =>
       internal.removePath(directory, item, isDirectory),
-    createScanStream: (
-      root: Path,
-      options?: Partial<ReaddirpOptions>
-    ): ReaddirpStream | undefined => internal.createScanStream(root, options),
+    createScanStream: (root: Path, options?: ScanStreamOptions): ReaddirpStream | undefined =>
+      internal.createScanStream(root, options),
     walkMissingRoot: async (path: string): Promise<number> => {
       const host = internal.handler;
       const original = host.addPathOnce;

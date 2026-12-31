@@ -34,6 +34,7 @@ import {
   EVENTS as EV,
   type EventName,
   isIBMi,
+  isLinux,
   isMacos,
   isWindows,
   logicalPathKey,
@@ -4791,6 +4792,343 @@ export function registerV6Tests(context: TestHarness): void {
       } finally {
         await watcher.close();
         backendTesting.setNativeWatchFactory();
+      }
+    });
+  });
+
+  describe('security regressions', () => {
+    if (!isWindows) {
+      it('should bound symlink DAG traversal linearly instead of blowing up exponentially', async () => {
+        const dagRoot = dpath('symlink-dag');
+        const depth = 14; // 2^14 = 16,384 logical paths if unbounded
+        for (let i = 0; i <= depth; i++) {
+          await mkdir(sp.join(dagRoot, `d${i}`), { recursive: true });
+        }
+        for (let i = 0; i < depth; i++) {
+          await symlink(sp.join('..', `d${i + 1}`), sp.join(dagRoot, `d${i}`, 'a'));
+          await symlink(sp.join('..', `d${i + 1}`), sp.join(dagRoot, `d${i}`, 'b'));
+        }
+        await write(sp.join(dagRoot, `d${depth}`, 'leaf.txt'), 'leaf');
+
+        const backends: Array<'native' | 'native-recursive' | 'polling'> = canUseRecursiveWatch
+          ? ['native', 'native-recursive', 'polling']
+          : ['native', 'polling'];
+        for (const backend of backends) {
+          const added: string[] = [];
+          const watcher = cwatch(sp.join(dagRoot, 'd0'), {
+            backend,
+            pollingInterval: 50,
+            atomic: false,
+          });
+          watcher.on(EV.ADD, (path) => added.push(path));
+          await waitForWatcher(watcher);
+
+          const watchedCount = Object.keys(watcher.getWatched()).length;
+          ok(
+            watchedCount < 100,
+            `expected bounded watched directories for ${backend}, got ${watchedCount}`
+          );
+          ok(
+            added.some((path) => path.endsWith(`${sp.sep}leaf.txt`)),
+            `expected leaf.txt to be discovered under ${backend}`
+          );
+          await watcher.close();
+        }
+      });
+
+      it('should stop subdirectory self-cycles on first hop under native-recursive', async () => {
+        const root = dpath('recursive-sub-cycle');
+        const sub = sp.join(root, 'sub');
+        await mkdir(sub, { recursive: true });
+        await write(sp.join(sub, 'file.txt'), 'ok');
+        await symlink(sub, sp.join(sub, 'loop'));
+
+        backendTesting.setRecursiveWatchFactory(() => createFakeNativeWatcher());
+        const watcher = new chokidar.FSWatcher({
+          backend: 'native-recursive',
+          atomic: false,
+        });
+        WATCHERS.push(watcher);
+        const added: string[] = [];
+        const dirs: string[] = [];
+        watcher.on(EV.ADD, (path) => added.push(path));
+        watcher.on(EV.ADD_DIR, (path) => dirs.push(path));
+
+        try {
+          const ready = waitForWatcher(watcher);
+          watcher.add(root);
+          await ready;
+
+          ok(added.includes(sp.join(sub, 'file.txt')));
+          ok(dirs.includes(sp.join(sub, 'loop')));
+          equal(
+            added.some((path) => path.includes(`${sp.sep}loop${sp.sep}`)),
+            false
+          );
+          equal(
+            dirs.some((path) => path.includes(`${sp.sep}loop${sp.sep}`)),
+            false
+          );
+        } finally {
+          await watcher.close();
+          backendTesting.setRecursiveWatchFactory();
+        }
+      });
+
+      it('should not dereference symlinks inside the scanner stream', async () => {
+        const root = dpath('no-follow-scanner');
+        await mkdir(root, { recursive: true });
+        await write(sp.join(root, 'target.txt'), 'ok');
+        await symlink(root, sp.join(root, 'circular'));
+        await symlink(sp.join(root, 'does-not-exist'), sp.join(root, 'dangling'));
+
+        const watcher = new chokidar.FSWatcher({ followSymlinks: false });
+        WATCHERS.push(watcher);
+        const stream = internals(watcher).createScanStream(root, { depth: 0 });
+        ok(stream);
+        const warns: unknown[] = [];
+        const entries: string[] = [];
+        stream.on('warn', (err) => warns.push(err));
+        await new Promise<void>((resolve, reject) => {
+          stream.on('data', (entry) => entries.push(entry.path));
+          stream.once(EV.ERROR, reject);
+          stream.once('end', resolve);
+        });
+        equal(warns.length, 0);
+        ok(entries.includes('circular'));
+        ok(entries.includes('dangling'));
+        ok(entries.includes('target.txt'));
+
+        // Targeted preFilter skips sibling symlinks before stat/lstat.
+        const targeted = internals(watcher).createScanStream(root, {
+          depth: 0,
+          preFilter: (entry) => entry.path === 'target.txt',
+        });
+        ok(targeted);
+        const targetedEntries: string[] = [];
+        const targetedWarns: unknown[] = [];
+        targeted.on('warn', (err) => targetedWarns.push(err));
+        await new Promise<void>((resolve, reject) => {
+          targeted.on('data', (entry) => targetedEntries.push(entry.path));
+          targeted.once(EV.ERROR, reject);
+          targeted.once('end', resolve);
+        });
+        deepEqual(targetedEntries, ['target.txt']);
+        equal(targetedWarns.length, 0);
+      });
+    }
+
+    it('should enforce stats-based directory ignored predicates on runtime native-recursive triggers', async () => {
+      const root = dpath('recursive-stats-ignore');
+      const secret = sp.join(root, 'secret');
+      const pub = sp.join(root, 'public');
+      await mkdir(secret, { recursive: true });
+      await mkdir(pub, { recursive: true });
+      await write(sp.join(secret, 'initial.txt'), 'secret');
+      await write(sp.join(pub, 'initial.txt'), 'public');
+
+      let publish!: (event: 'rename' | 'change', filename: string | null) => void;
+      backendTesting.setRecursiveWatchFactory((_path, _options, listener) => {
+        publish = listener;
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        atomic: false,
+        ignored: (path, stats) => Boolean(stats?.isDirectory() && sp.basename(path) === 'secret'),
+      });
+      WATCHERS.push(watcher);
+      const events: Array<[EventName, string]> = [];
+      watcher.on(EV.ALL, (event, path) => events.push([event, path]));
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(root);
+        await ready;
+
+        equal(
+          events.some(([, path]) => path.includes(`${sp.sep}secret`)),
+          false
+        );
+
+        events.length = 0;
+        const runtimeSecret = sp.join(secret, 'runtime.txt');
+        const nestedSecret = sp.join(secret, 'sub', 'deep.txt');
+        const runtimePublic = sp.join(pub, 'runtime.txt');
+        await mkdir(sp.dirname(nestedSecret), { recursive: true });
+        await write(runtimeSecret, 'still-secret');
+        await write(nestedSecret, 'deep-secret');
+        await write(runtimePublic, 'allowed');
+
+        publish('rename', sp.join('secret', 'runtime.txt'));
+        publish('rename', sp.join('secret', 'sub', 'deep.txt'));
+        publish('rename', sp.join('public', 'runtime.txt'));
+        await internals(watcher).drainTasks();
+
+        equal(
+          events.some(([, path]) => path.includes(`${sp.sep}secret`)),
+          false
+        );
+        equal(internals(watcher).watched.has(logicalPathKey(secret)), false);
+        ok(events.some(([event, path]) => event === EV.ADD && path === runtimePublic));
+      } finally {
+        await watcher.close();
+        backendTesting.setRecursiveWatchFactory();
+      }
+    });
+
+    if (isLinux) {
+      it('should not retire the shared Linux native handle when unlinking a same-named child', async () => {
+        const root = dpath('same-name');
+        await mkdir(root, { recursive: true });
+        // Ensure directory birthtime predates the coarse kernel timestamp tick.
+        await delay(70);
+
+        let opened = 0;
+        backendTesting.setNativeWatchFactory((path, options, listener) => {
+          if (sp.resolve(path) === sp.resolve(root)) opened += 1;
+          return nativeWatch(path, options, listener);
+        });
+        const watcher = new chokidar.FSWatcher({
+          backend: 'native',
+          ignoreInitial: true,
+          atomic: false,
+        });
+        WATCHERS.push(watcher);
+        const state = internals(watcher);
+        const originalRead = state.handler.readDirectory.bind(state.handler);
+        let rescans = 0;
+        state.handler.readDirectory = (...args) => {
+          if (sp.resolve(args[0]) === sp.resolve(root)) rescans += 1;
+          return originalRead(...args);
+        };
+
+        try {
+          const ready = waitForWatcher(watcher);
+          watcher.add(root);
+          await ready;
+          equal(opened, 1);
+          rescans = 0;
+
+          const sameNamedChild = sp.join(root, sp.basename(root));
+          for (let i = 0; i < 4; i++) {
+            await write(sameNamedChild, `v${i}`);
+            await delay(30);
+            await unlink(sameNamedChild);
+            await delay(30);
+          }
+          await state.drainTasks();
+          equal(opened, 1);
+          equal(rescans, 0);
+
+          // Actual directory delete+recreate must still retire and re-establish the handle.
+          const addSpy = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, addSpy);
+          rmSync(root, { recursive: true });
+          mkdirSync(root);
+          await delay(100);
+          const after = sp.join(root, 'after-replace.txt');
+          await write(after, 'ok');
+          await waitFor([[addSpy, 1, [after]]]);
+          ok(opened >= 2);
+        } finally {
+          await watcher.close();
+          backendTesting.setNativeWatchFactory();
+        }
+      });
+    }
+
+    it('should drop ignored triggers before the recursive replay buffer and bound overflow rescans', async () => {
+      const root = dpath('replay-livelock');
+      const noisy = sp.join(root, 'noisy');
+      await mkdir(noisy, { recursive: true });
+      await write(sp.join(root, 'ok.txt'), 'ok');
+
+      let publish!: (event: 'rename' | 'change', filename: string | null) => void;
+      backendTesting.setRecursiveWatchFactory((_path, _options, listener) => {
+        publish = listener;
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        ignored: noisy,
+        atomic: false,
+      });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const originalRescan = state.handler.rescanRecursiveTree.bind(state.handler);
+      let rescanCount = 0;
+      state.handler.rescanRecursiveTree = async (...args) => {
+        rescanCount += 1;
+        return originalRescan(...args);
+      };
+      const originalScan = state.handler.scanRecursiveTree.bind(state.handler);
+      let injectedIgnoredStorm = false;
+      state.handler.scanRecursiveTree = (...args) => {
+        if (!injectedIgnoredStorm) {
+          injectedIgnoredStorm = true;
+          for (let i = 0; i < 2000; i++) {
+            publish('rename', sp.join('noisy', `burst-${i}.txt`));
+          }
+        }
+        return originalScan(...args);
+      };
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(root);
+        await ready;
+        equal(rescanCount, 0);
+      } finally {
+        await watcher.close();
+        backendTesting.setRecursiveWatchFactory();
+      }
+
+      // Now verify an unbounded storm of non-ignored triggers still settles `ready`.
+      let stormPublish!: (event: 'rename' | 'change', filename: string | null) => void;
+      backendTesting.setRecursiveWatchFactory((_path, _options, listener) => {
+        stormPublish = listener;
+        return createFakeNativeWatcher();
+      });
+      const stormWatcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        atomic: false,
+      });
+      WATCHERS.push(stormWatcher);
+      const stormState = internals(stormWatcher);
+      const stormOriginalRescan = stormState.handler.rescanRecursiveTree.bind(stormState.handler);
+      let stormRescans = 0;
+      let stormTriggerOverflow = true;
+      stormState.handler.rescanRecursiveTree = async (...args) => {
+        stormRescans += 1;
+        if (stormTriggerOverflow && stormRescans <= 10) {
+          for (let i = 0; i <= 1024; i++) {
+            stormPublish('rename', `storm-${stormRescans}-${i}.txt`);
+          }
+        }
+        return stormOriginalRescan(...args);
+      };
+      const stormOriginalScan = stormState.handler.scanRecursiveTree.bind(stormState.handler);
+      let triggeredInitial = false;
+      stormState.handler.scanRecursiveTree = (...args) => {
+        if (!triggeredInitial) {
+          triggeredInitial = true;
+          for (let i = 0; i <= 1024; i++) {
+            stormPublish('rename', `initial-storm-${i}.txt`);
+          }
+        }
+        return stormOriginalScan(...args);
+      };
+
+      try {
+        const ready = waitForWatcher(stormWatcher);
+        stormWatcher.add(root);
+        await ready;
+        stormTriggerOverflow = false;
+        ok(stormRescans >= 1 && stormRescans <= 6, `expected bounded rescans, got ${stormRescans}`);
+      } finally {
+        await stormWatcher.close();
+        backendTesting.setRecursiveWatchFactory();
       }
     });
   });

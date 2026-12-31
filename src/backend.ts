@@ -1,5 +1,5 @@
 import type { FSWatcher as NativeFsWatcher, Stats, WatchEventType, WatchListener } from 'node:fs';
-import { watch as fsWatch, realpathSync } from 'node:fs';
+import { watch as fsWatch, lstatSync, realpathSync, statSync } from 'node:fs';
 import { lstat, open, stat } from 'node:fs/promises';
 import * as sp from 'node:path';
 import {
@@ -226,9 +226,21 @@ function projectNativeRelativePath(nativeRoot: string, relativePath: string | nu
 
 type NativeSubscriber = BackendHandlers & { watchedPath: string; persistent: boolean };
 
+type NativeDirIdentity = {
+  dev: bigint;
+  ino: bigint;
+  birthtimeNs: bigint;
+};
+
+type LinuxSelfRemovalState =
+  | { kind: 'disabled' }
+  | { kind: 'idle'; identity: NativeDirIdentity; sameNamedChild: boolean }
+  | { kind: 'checking'; identity: NativeDirIdentity; sameNamedChild: boolean };
+
 export type FsWatchContainer = SharedResourceState<NativeSubscriber> & {
   watcher: NativeFsWatcher;
   sequence: number;
+  selfRemoval: LinuxSelfRemovalState;
 };
 
 const FsWatchInstances = new Map<BackendResourceKey, FsWatchContainer>();
@@ -456,28 +468,86 @@ async function handleNativeError(
   closeFailedNativeResource(cont, error);
 }
 
+const LINUX_BIRTHTIME_AMBIGUITY_MS = 50;
+
+function createLinuxSelfRemovalState(nativePath: string): LinuxSelfRemovalState {
+  if (!isLinux) return { kind: 'disabled' };
+  try {
+    const info = statSync(nativePath, { bigint: true });
+    if (!info.isDirectory()) return { kind: 'disabled' };
+    let sameNamedChild = false;
+    try {
+      lstatSync(sp.join(nativePath, sp.basename(nativePath)));
+      sameNamedChild = true;
+    } catch {
+      // No same-named child currently present.
+    }
+    return {
+      kind: 'idle',
+      identity: { dev: info.dev, ino: info.ino, birthtimeNs: info.birthtimeNs },
+      sameNamedChild,
+    };
+  } catch {
+    return { kind: 'disabled' };
+  }
+}
+
 /**
  * inotify reports a watched directory's own deletion (IN_DELETE_SELF, IN_IGNORED)
  * as `rename` of its basename, after which the handle is dead. When the directory
- * was recreated before this callback ran, nothing else reveals that: ext4 even
- * reuses the inode number. Retire the handle so subscribers re-subscribe the new
- * directory and reconcile it. A same-named child that still exists is no sign.
+ * was recreated before this callback ran, ext4 can reuse the inode number; check
+ * `(dev, ino, birthtimeNs)` and whether a same-named child was present so unlinking
+ * an ordinary child sharing the parent's basename does not tear down the shared
+ * handle and trigger full-directory rescans.
  */
 async function retireIfSelfRemoved(cont: FsWatchContainer, nativePath: string): Promise<void> {
+  if (cont.selfRemoval.kind !== 'idle') return;
+  const { identity } = cont.selfRemoval;
+  let { sameNamedChild } = cont.selfRemoval;
+  cont.selfRemoval = { kind: 'checking', identity, sameNamedChild };
   try {
-    await lstat(sp.join(nativePath, sp.basename(nativePath)));
-    return;
-  } catch (error) {
-    if (!isMissingError(error)) return;
+    try {
+      await lstat(sp.join(nativePath, sp.basename(nativePath)));
+      sameNamedChild = true;
+      return;
+    } catch (error) {
+      if (!isMissingError(error)) return;
+    }
+    let current: import('node:fs').BigIntStats;
+    try {
+      current = await stat(nativePath, { bigint: true });
+      if (!current.isDirectory()) return;
+    } catch {
+      // Deleted and not recreated: subscribers reconcile the removal themselves.
+      return;
+    }
+    if (cont.state !== 'ACTIVE' || FsWatchInstances.get(cont.resource) !== cont) return;
+    const hasBirth = identity.birthtimeNs !== 0n && current.birthtimeNs !== 0n;
+    const identityChanged =
+      current.dev !== identity.dev ||
+      current.ino !== identity.ino ||
+      (hasBirth && current.birthtimeNs !== identity.birthtimeNs);
+    if (!identityChanged) {
+      if (sameNamedChild) {
+        sameNamedChild = false;
+        return;
+      }
+      // If birthtime is supported and the directory predates the coarse kernel
+      // clock tick, an identical birthtime proves it was not recreated.
+      if (
+        hasBirth &&
+        Date.now() - Number(identity.birthtimeNs / 1_000_000n) >= LINUX_BIRTHTIME_AMBIGUITY_MS
+      ) {
+        return;
+      }
+    }
+    closeFailedNativeResource(cont, new Error(`Watched directory was replaced: ${nativePath}`));
+  } finally {
+    if (cont.selfRemoval.kind === 'checking') {
+      cont.selfRemoval =
+        cont.state === 'ACTIVE' ? { kind: 'idle', identity, sameNamedChild } : { kind: 'disabled' };
+    }
   }
-  try {
-    if (!(await stat(nativePath)).isDirectory()) return;
-  } catch {
-    // Deleted and not recreated: subscribers reconcile the removal themselves.
-    return;
-  }
-  if (cont.state !== 'ACTIVE' || FsWatchInstances.get(cont.resource) !== cont) return;
-  closeFailedNativeResource(cont, new Error(`Watched directory was replaced: ${nativePath}`));
 }
 
 function createNativeContainer(
@@ -488,6 +558,7 @@ function createNativeContainer(
   subscriber: NativeSubscriber
 ): FsWatchContainer | undefined {
   let cont: FsWatchContainer;
+  const selfRemoval = createLinuxSelfRemovalState(nativePath);
   const watcher = createFsWatchInstance(
     nativePath,
     options,
@@ -505,6 +576,7 @@ function createNativeContainer(
     ...createSharedResourceState<NativeSubscriber>(resourceKey, [subscriber]),
     watcher,
     sequence: 0,
+    selfRemoval,
   };
   FsWatchInstances.set(resourceKey, cont);
   watcher.on(EV.ERROR, (error: Error & { code: string }) => {

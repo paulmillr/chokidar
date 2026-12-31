@@ -1,9 +1,9 @@
 /*! chokidar - MIT License (c) 2012 Paul Miller (paulmillr.com) */
 import { EventEmitter } from 'node:events';
-import { realpathSync, type Stats } from 'node:fs';
+import { type Dirent, realpathSync, type Stats } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import * as sp from 'node:path';
-import { readdirp, type ReaddirpOptions, ReaddirpStream } from 'readdirp';
+import { type EntryInfo, ReaddirpStream } from 'readdirp';
 import { selectBackend } from './backend.js';
 import { EventPolicy } from './policy.js';
 import { ObservationEngine } from './reconcile.js';
@@ -37,7 +37,7 @@ import {
   type WatchHandlers,
   WatchHelper,
 } from './runtime.js';
-import { LifecycleScope, ReconciliationQueue, TreeState } from './tree.js';
+import { LifecycleScope, ReconciliationQueue, type ScanStreamOptions, TreeState } from './tree.js';
 
 export type {
   AWF,
@@ -60,6 +60,41 @@ export type {
 const DOT_RE = /\..*\.(sw[px])$|~$|\.subl.*\.tmp/;
 const WATCH_BACKENDS = new Set<WatchBackend>(['auto', 'native', 'native-recursive', 'polling']);
 const DEF_AWF = Object.freeze({ stabilityThreshold: 2000, pollInterval: 100 });
+
+/**
+ * Scanner stream that never dereferences symlinks via `realpath()` + `lstat()`
+ * inside `readdirp`. Chokidar applies its own ignore, depth, and symlink
+ * traversal rules after `lstat`, and optional `preFilter` skips even `lstat`
+ * for non-matching entries in targeted single-child scans.
+ */
+class NoFollowScanStream extends ReaddirpStream {
+  private readonly preFilter?: (entry: EntryInfo) => boolean;
+
+  constructor(options: ScanStreamOptions & { root: string }) {
+    const { preFilter, ...readdirpOpts } = options;
+    super(readdirpOpts);
+    this.preFilter = preFilter;
+  }
+
+  override _formatEntry(dirent: string | Dirent, path: string) {
+    if (this.preFilter) {
+      const basename = typeof dirent === 'string' ? dirent : dirent.name;
+      const fullPath = sp.join(path, basename);
+      const entry: EntryInfo = { path: fullPath.slice(this._relStart), fullPath, basename };
+      if (!this.preFilter(entry)) return undefined;
+    }
+    return super._formatEntry(dirent, path);
+  }
+
+  override _getEntryType(entry: EntryInfo): '' | 'file' | 'directory' {
+    if (!entry || !(this._statsProp in entry)) return '';
+    const stats = entry[this._statsProp];
+    if (!stats) return '';
+    if (stats.isFile()) return 'file';
+    if (stats.isDirectory()) return 'directory';
+    return '';
+  }
+}
 
 function* ancestorKeys(path: Path): Generator<string> {
   let current = sp.resolve(path);
@@ -263,6 +298,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
   #pathBarriers: Map<string, number>;
   #closePromise?: Promise<void>;
   #userIgnored?: MatchFunction;
+  #hasStatIgnored: boolean;
   #ignoredMatchers: MatcherObject[] = [];
   #pathIgnored?: ReturnType<typeof compilePathIgnores>;
   #roots: Set<string>;
@@ -383,6 +419,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
       publish: (event, args) => this.emitWithAll(event, args as EmitArgs),
     });
     this.handler = new ObservationEngine(this);
+    this.#hasStatIgnored = opts.ignored.some((item) => typeof item === 'function');
     // You’re frozen when your heart’s not open.
     Object.freeze(opts);
   }
@@ -649,6 +686,11 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     }
   }
 
+  /** @internal */
+  public hasStatIgnored(): boolean {
+    return this.#hasStatIgnored;
+  }
+
   /**
    * Determines whether user has asked to ignore this path.
    * @internal
@@ -805,10 +847,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     // but never removed from the map in case the path was deleted.
     // This leads to an incorrect state if the path was recreated:
     // https://github.com/paulmillr/chokidar/blob/e1753ddbc9571bdc33b4a4af172d52cb6e611c10/lib/nodefs-handler.js#L553
-    if (this.tree.symlinkPaths.has(logicalKey)) {
-      this.tree.symlinkPaths.delete(logicalKey);
-    }
-    this.tree.resolvingSymlinks.delete(logicalKey);
+    this.tree.deleteSymlink(logicalKey);
 
     // If we wait for this file to be fully written, cancel the wait.
     const suppressEvent = this.events.onPathRemoved(path);
@@ -860,12 +899,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
       for (const key of this.tree.observed.keys()) {
         if (contains(key)) this.tree.observed.delete(key);
       }
-      for (const key of this.tree.symlinkPaths.keys()) {
-        if (contains(key)) this.tree.symlinkPaths.delete(key);
-      }
-      for (const key of this.tree.resolvingSymlinks) {
-        if (contains(key)) this.tree.resolvingSymlinks.delete(key);
-      }
+      this.tree.deleteSymlinksWhere(contains);
       this.events.cancelWhere(contains);
       this.reconciliation.forgetPending(
         (scope, candidate) => contains(scope) || contains(candidate)
@@ -912,10 +946,10 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
   }
 
   /** @internal */
-  public createScanStream(root: Path, opts?: Partial<ReaddirpOptions>): ReaddirpStream | undefined {
+  public createScanStream(root: Path, opts?: ScanStreamOptions): ReaddirpStream | undefined {
     if (this.closed) return;
-    const options = { type: EV.ALL, alwaysStat: true, lstat: true, depth: 0, ...opts };
-    const stream = readdirp(root, options);
+    const options = { type: EV.ALL, alwaysStat: true, lstat: true, depth: 0, ...opts, root };
+    const stream = new NoFollowScanStream(options);
     this.streams.add(stream);
     const finalize = () => this.streams.delete(stream);
     stream.once('close', finalize);

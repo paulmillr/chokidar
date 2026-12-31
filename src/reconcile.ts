@@ -33,6 +33,7 @@ import { type DirEntry, resolveRecursiveCandidate, type WatcherContext } from '.
 
 const EV = EVENTS;
 const RECURSIVE_TRIGGER_BUFFER_LIMIT = 1024;
+const MAX_INITIAL_OVERFLOW_RESCANS = 4;
 const MAX_NATIVE_RESUBSCRIBES = 3;
 const FALLBACK_SUBSCRIBE_CONCURRENCY = 16;
 type AddPathOutcome = 'complete' | 'watch-parent' | 'retry-root';
@@ -111,6 +112,10 @@ type MappedFileMode =
   | { kind: 'closed' };
 
 type DirectoryInitPhase = 'scanning' | 'replaying' | 'live' | 'recovering' | 'closed';
+type ReplayOutcome<T> =
+  | { kind: 'live' }
+  | { kind: 'deferred-overflow'; overflow: T }
+  | { kind: 'inactive' };
 
 /**
  * Shared subscribe -> scan -> replay (with overflow rescan) -> live/recovering
@@ -150,16 +155,22 @@ class DirectoryInitSession<T> {
     isActive: () => boolean,
     onOverflow: (overflow: T) => Promise<void>,
     onEntry: (entry: T) => Promise<void>
-  ): Promise<void> {
-    if (this.phase !== 'scanning') return;
+  ): Promise<ReplayOutcome<T>> {
+    if (this.phase !== 'scanning') return { kind: 'inactive' };
     this.phase = 'replaying';
     let index = 0;
+    let overflowRescans = 0;
+    let deferredOverflow: T | undefined;
     try {
       while (this.phase === 'replaying' && isActive()) {
         if (this.buffer.overflow !== undefined) {
           const overflow = this.buffer.overflow;
           this.buffer.clear();
           index = 0;
+          if (++overflowRescans > MAX_INITIAL_OVERFLOW_RESCANS) {
+            deferredOverflow = overflow;
+            break;
+          }
           await onOverflow(overflow);
           continue;
         }
@@ -169,7 +180,11 @@ class DirectoryInitSession<T> {
       }
       if (this.phase === 'replaying' && isActive()) {
         this.phase = 'live';
+        return deferredOverflow !== undefined
+          ? { kind: 'deferred-overflow', overflow: deferredOverflow }
+          : { kind: 'live' };
       }
+      return { kind: 'inactive' };
     } finally {
       this.buffer.clear();
     }
@@ -936,6 +951,7 @@ export class ObservationEngine {
     const filterEntry = (entry: EntryInfo) =>
       (target === undefined || entry.path === target) && wh.filterEntry(entry);
     const stream = this.fsw.createScanStream(directory, {
+      preFilter: target === undefined ? undefined : (entry) => entry.path === target,
       fileFilter: filterEntry,
       directoryFilter: filterEntry,
     });
@@ -1136,8 +1152,11 @@ export class ObservationEngine {
           const full = logicalPathKey(entry.fullPath);
           try {
             if (!this.isHelperActive(wh, path)) return;
+            const linkHelper = wh.fork(path);
+            await this.populateAncestry(linkHelper, dir, directory);
+            if (!this.isHelperActive(linkHelper, path)) return;
             const entryDepth = baseDepth + entry.path.split(/[/\\]/).length;
-            await this.addPathOnce(path, initialAdd, wh, entryDepth);
+            await this.addPathOnce(path, initialAdd, linkHelper, entryDepth);
           } finally {
             this.fsw.tree.resolvingSymlinks.delete(full);
           }
@@ -1203,6 +1222,60 @@ export class ObservationEngine {
   private candidateDepth(root: string, candidate: string): number {
     const relative = sp.relative(root, candidate);
     return relative ? relative.split(sp.sep).length : 0;
+  }
+
+  private async populateAncestry(wh: WatchHelper, root: string, directory: string): Promise<void> {
+    if (!this.fsw.options.followSymlinks) return;
+    const relative = sp.relative(root, directory);
+    if (!relative) return;
+    const parts = relative.split(sp.sep);
+    let ancestor = root;
+    for (const part of parts) {
+      ancestor = sp.join(ancestor, part);
+      try {
+        wh.realpathAncestry.add(logicalPathKey(await fsrealpath(ancestor)));
+      } catch {
+        wh.realpathAncestry.add(logicalPathKey(ancestor));
+      }
+    }
+  }
+
+  private async hasIgnoredUntrackedAncestor(root: string, candidate: string): Promise<boolean> {
+    const relative = sp.relative(root, candidate);
+    if (!relative) return false;
+    const parts = relative.split(sp.sep);
+    let ancestor = root;
+    for (let index = 0; index < parts.length - 1; index++) {
+      ancestor = sp.join(ancestor, parts[index]);
+      if (this.fsw.tree.peekDirectory(ancestor)) continue;
+      let ancestorStats: Stats;
+      try {
+        ancestorStats = await lstat(ancestor);
+      } catch (error) {
+        if (isMissingError(error)) return false;
+        this.reportError(error);
+        return true;
+      }
+      if (this.fsw.isIgnored(ancestor, ancestorStats)) {
+        this.removeIgnoredCandidate(root, ancestor);
+        return true;
+      }
+      if (ancestorStats.isSymbolicLink() && this.fsw.options.followSymlinks) {
+        let targetStats: Stats;
+        try {
+          targetStats = await stat(ancestor);
+        } catch (error) {
+          if (isMissingError(error)) return false;
+          this.reportError(error);
+          return true;
+        }
+        if (this.fsw.isIgnored(ancestor, targetStats)) {
+          this.removeIgnoredCandidate(root, ancestor);
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private candidateIgnored(root: string, candidate: string, stats?: Stats): boolean {
@@ -1300,6 +1373,10 @@ export class ObservationEngine {
     if (this.candidateIgnored(root, candidate)) {
       this.removeIgnoredCandidate(root, candidate);
       return;
+    }
+    if (!exact && candidate !== root && fsw.hasStatIgnored()) {
+      if (await this.hasIgnoredUntrackedAncestor(root, candidate)) return;
+      if (!this.isHelperActive(rootHelper, candidate)) return;
     }
 
     let stats: Stats;
@@ -1459,6 +1536,8 @@ export class ObservationEngine {
         if (isRoot || !currentTarget || !this.isHelperActive(rootHelper, candidate)) return;
         const linkHelper = helper().fork(candidate);
         linkHelper.recursiveRoot = undefined;
+        await this.populateAncestry(linkHelper, root, parentPath);
+        if (!this.isHelperActive(rootHelper, candidate)) return;
         await this.addPathOnce(candidate, false, linkHelper, depth);
         return;
       }
@@ -1473,6 +1552,8 @@ export class ObservationEngine {
           fsw.closePath(candidate, true);
           const linkHelper = helper().fork(candidate);
           linkHelper.recursiveRoot = undefined;
+          await this.populateAncestry(linkHelper, root, parentPath);
+          if (!this.isHelperActive(rootHelper, candidate)) return;
           await this.addPathOnce(candidate, false, linkHelper, depth);
         }
         return;
@@ -1480,6 +1561,8 @@ export class ObservationEngine {
       if (!tracked) {
         const linkHelper = helper().fork(candidate);
         linkHelper.recursiveRoot = undefined;
+        await this.populateAncestry(linkHelper, root, parentPath);
+        if (!this.isHelperActive(rootHelper, candidate)) return;
         await this.addPathOnce(candidate, false, linkHelper, depth);
       } else if (!fsw.tree.watched.has(logicalKey)) {
         fsw.emitEvent(EV.CHANGE, candidate, stats);
@@ -1662,6 +1745,12 @@ export class ObservationEngine {
     const processTrigger = (trigger: NativeTrigger): void => {
       if (!acceptsTrigger()) return;
       if (session.isInitializing) {
+        if (trigger.relativePath !== null) {
+          const candidate = resolveRecursiveCandidate(dir, trigger.relativePath);
+          if (candidate && (fsw.isUnwatched(candidate) || this.candidateIgnored(dir, candidate))) {
+            return;
+          }
+        }
         session.buffer.push(trigger);
         return;
       }
@@ -1705,7 +1794,7 @@ export class ObservationEngine {
     try {
       await this.scanRecursiveTree(dir, initialAdd, wh, depth);
       if (!session.deferredFailure) {
-        await session.replayAndGoLive(
+        const replayOutcome = await session.replayAndGoLive(
           () => acceptsTrigger(),
           async () => {
             // Collapse to one tree rescan; triggers arriving during it are
@@ -1748,6 +1837,25 @@ export class ObservationEngine {
             );
           }
         );
+        if (replayOutcome.kind === 'deferred-overflow') {
+          const overflowTrigger: NativeTrigger = {
+            kind: 'native',
+            resource: subscription!.resource,
+            rawEvent: EV.CHANGE,
+            relativePath: null,
+            sequence: Number.MAX_SAFE_INTEGER,
+            observedAt: backendNow(),
+          };
+          void this.reconcileBackendTrigger(
+            dir,
+            true,
+            overflowTrigger,
+            () =>
+              acceptsTrigger() ? this.reconcileNativeTrigger(dir, wh, overflowTrigger) : undefined,
+            () => acceptsTrigger(),
+            true
+          );
+        }
       }
       if (session.deferredFailure) {
         // A failure while scanning or replaying enqueued no recovery; there is
@@ -2144,6 +2252,12 @@ export class ObservationEngine {
     ): Promise<void> | undefined => {
       if (!isActive(candidate)) return;
       if (session.isInitializing) {
+        if (
+          candidate !== dir &&
+          (this.fsw.isUnwatched(candidate) || this.candidateIgnored(dir, candidate))
+        ) {
+          return;
+        }
         session.buffer.push({ path: candidate, stats: currentStats, trigger });
         return;
       }
@@ -2171,7 +2285,7 @@ export class ObservationEngine {
 
     try {
       await this.readDirectory(dir, initialAdd, wh, undefined, dir, depth, listed);
-      await session.replayAndGoLive(
+      const replayOutcome = await session.replayAndGoLive(
         () => !this.fsw.closed && isActive(dir),
         async (overflow) => {
           // Triggers arriving during the bulk rescan are buffered again and
@@ -2203,6 +2317,17 @@ export class ObservationEngine {
           );
         }
       );
+      if (replayOutcome.kind === 'deferred-overflow') {
+        const { overflow } = replayOutcome;
+        void this.reconcileBackendTrigger(
+          dir,
+          false,
+          overflow.trigger,
+          () => observeDirectory(dir, overflow.stats, overflow.trigger),
+          () => isActive(dir),
+          true
+        );
+      }
     } finally {
       listed?.clear();
       listed = undefined;
@@ -2357,7 +2482,20 @@ export class ObservationEngine {
         if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
           return 'complete';
         }
-        if (isSymbolicLink && wh.realpathAncestry.has(targetKey)) {
+        const expandsSymlinkDir =
+          isSymbolicLink &&
+          target === undefined &&
+          (this.fsw.options.depth == null || depth <= this.fsw.options.depth);
+        if (
+          isSymbolicLink &&
+          (wh.realpathAncestry.has(targetKey) ||
+            (expandsSymlinkDir &&
+              !this.fsw.tree.canFollowSymlinkTarget(
+                targetKey,
+                absPath,
+                Boolean(wh.followedSymlink)
+              )))
+        ) {
           const parent = this.fsw.tree.getDirectory(sp.dirname(wh.watchPath));
           parent.add(sp.basename(wh.watchPath));
           this.fsw.tree.getDirectory(wh.watchPath);
@@ -2378,24 +2516,43 @@ export class ObservationEngine {
         if (wh.recursiveRoot && isSymbolicLink) {
           wh.recursiveRoot = undefined;
         }
-        if (isSymbolicLink) wh.recursiveDisabled = true;
-        const dirOutcome = await this.handleDirectory(
-          wh.watchPath,
-          stats,
-          initialAdd,
-          depth,
-          target,
-          wh,
-          ownerPath
-        );
-        if (dirOutcome === 'retry-root') return 'retry-root';
+        if (isSymbolicLink) {
+          wh.recursiveDisabled = true;
+          wh.followedSymlink = true;
+        }
+        if (expandsSymlinkDir) {
+          this.fsw.tree.registerFollowedSymlinkTarget(targetKey, absPath);
+        }
+        let dirOutcome: DirectoryWatchOutcome;
+        try {
+          dirOutcome = await this.handleDirectory(
+            wh.watchPath,
+            stats,
+            initialAdd,
+            depth,
+            target,
+            wh,
+            ownerPath
+          );
+        } catch (error) {
+          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          throw error;
+        }
+        if (dirOutcome === 'retry-root') {
+          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          return 'retry-root';
+        }
         closer = dirOutcome;
         if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
+          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
           if (closer) await closer();
           return 'complete';
         }
         // The directory vanished before it could be subscribed: keep climbing.
-        if (target && !closer) return 'watch-parent';
+        if (target && !closer) {
+          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          return 'watch-parent';
+        }
         // Preserve this symlink's target path before subscribing to its parent so
         // an immediate parent callback cannot misclassify setup as a retarget.
         if (isSymbolicLink) {

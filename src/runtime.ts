@@ -329,6 +329,8 @@ export class WatchHelper {
   /** Set when a directory is observed only for a directly watched symlink inside it. */
   linkParent?: boolean;
   recursiveDisabled?: boolean;
+  /** Set once traversal has descended through at least one followed directory symlink. */
+  followedSymlink?: boolean;
   observationTrigger?: NativeTrigger;
   realpathAncestry: Set<string>;
   pathGeneration: number;
@@ -347,6 +349,7 @@ export class WatchHelper {
     const helper = new WatchHelper(path, this.followSymlinks, this.context);
     helper.recursiveRoot = this.recursiveRoot;
     helper.recursiveDisabled = this.recursiveDisabled;
+    helper.followedSymlink = this.followedSymlink;
     helper.observationTrigger = this.observationTrigger;
     helper.realpathAncestry = new Set(this.realpathAncestry);
     helper.pathGeneration = this.pathGeneration;
