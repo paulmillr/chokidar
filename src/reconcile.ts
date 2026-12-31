@@ -34,6 +34,7 @@ import { type DirEntry, resolveRecursiveCandidate, type WatcherContext } from '.
 const EV = EVENTS;
 const RECURSIVE_TRIGGER_BUFFER_LIMIT = 1024;
 const MAX_INITIAL_OVERFLOW_RESCANS = 4;
+const MAX_ROOT_RETRIES = 16;
 const MAX_NATIVE_RESUBSCRIBES = 3;
 const FALLBACK_SUBSCRIBE_CONCURRENCY = 16;
 type AddPathOutcome = 'complete' | 'watch-parent' | 'retry-root';
@@ -2393,6 +2394,7 @@ export class ObservationEngine {
     let candidate = path;
     let childTarget = target;
     const generation = this.fsw.lifecycle.generation;
+    let retries = 0;
     while (this.fsw.lifecycle.isActive(generation)) {
       const outcome = await this.addPathOnce(
         candidate,
@@ -2405,6 +2407,7 @@ export class ObservationEngine {
       );
       if (outcome === 'complete') return;
       if (outcome === 'retry-root') {
+        if (++retries > MAX_ROOT_RETRIES) return;
         candidate = path;
         childTarget = target;
         continue;
@@ -2482,19 +2485,19 @@ export class ObservationEngine {
         if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
           return 'complete';
         }
-        const expandsSymlinkDir =
+        // Explicit user-requested symlink roots and 1st-hop discovered symlinks
+        // cannot amplify exponentially; only chained symlinks are bounded against DAG bombs.
+        const expandsChainedSymlinkDir =
           isSymbolicLink &&
+          priorWh !== undefined &&
+          wh.symlinkDepth > 0 &&
           target === undefined &&
           (this.fsw.options.depth == null || depth <= this.fsw.options.depth);
         if (
           isSymbolicLink &&
           (wh.realpathAncestry.has(targetKey) ||
-            (expandsSymlinkDir &&
-              !this.fsw.tree.canFollowSymlinkTarget(
-                targetKey,
-                absPath,
-                Boolean(wh.followedSymlink)
-              )))
+            (expandsChainedSymlinkDir &&
+              !this.fsw.tree.canFollowSymlinkTarget(targetKey, absPath, wh.symlinkDepth)))
         ) {
           const parent = this.fsw.tree.getDirectory(sp.dirname(wh.watchPath));
           parent.add(sp.basename(wh.watchPath));
@@ -2518,9 +2521,9 @@ export class ObservationEngine {
         }
         if (isSymbolicLink) {
           wh.recursiveDisabled = true;
-          wh.followedSymlink = true;
+          if (priorWh !== undefined) wh.symlinkDepth += 1;
         }
-        if (expandsSymlinkDir) {
+        if (expandsChainedSymlinkDir) {
           this.fsw.tree.registerFollowedSymlinkTarget(targetKey, absPath);
         }
         let dirOutcome: DirectoryWatchOutcome;
@@ -2535,22 +2538,32 @@ export class ObservationEngine {
             ownerPath
           );
         } catch (error) {
-          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
           throw error;
         }
         if (dirOutcome === 'retry-root') {
-          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
           return 'retry-root';
         }
         closer = dirOutcome;
         if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
-          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
           if (closer) await closer();
           return 'complete';
         }
-        // The directory vanished before it could be subscribed: keep climbing.
+        // Only keep climbing when the directory actually vanished before it
+        // could be subscribed; an existing unreadable/unwatchable directory
+        // must stop instead of bouncing back via an intermediate ancestor.
         if (target && !closer) {
-          if (expandsSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          try {
+            const currentStats = await lstat(wh.watchPath);
+            const effectiveStats =
+              currentStats.isSymbolicLink() && follow ? await stat(wh.watchPath) : currentStats;
+            if (effectiveStats.isDirectory()) return 'complete';
+          } catch (error) {
+            if (!isMissingError(error)) return 'complete';
+          }
           return 'watch-parent';
         }
         // Preserve this symlink's target path before subscribing to its parent so

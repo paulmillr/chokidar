@@ -4836,6 +4836,99 @@ export function registerV6Tests(context: TestHarness): void {
         }
       });
 
+      it('should watch five direct symlink roots and two nested symlink aliases to the same target', async () => {
+        const root = dpath('symlink-aliases');
+        const shared = sp.join(root, 'shared');
+        await mkdir(shared, { recursive: true });
+        await write(sp.join(shared, 'item.txt'), 'ok');
+
+        // 5 explicitly requested symlink roots pointing to the same target.
+        const directRoots: string[] = [];
+        for (let i = 0; i < 5; i++) {
+          const alias = sp.join(root, `direct-${i}`);
+          await symlink(shared, alias);
+          directRoots.push(alias);
+        }
+        const directAdded: string[] = [];
+        const directWatcher = cwatch(directRoots, { backend: 'native', atomic: false });
+        directWatcher.on(EV.ADD, (path) => directAdded.push(path));
+        await waitForWatcher(directWatcher);
+        for (const alias of directRoots) {
+          ok(
+            directAdded.includes(sp.join(alias, 'item.txt')),
+            `expected explicit symlink root ${alias} to discover item.txt`
+          );
+        }
+        await directWatcher.close();
+
+        // 2 nested symlink aliases (workspace/pkgA(link)/shared(link) and pkgB(link)/shared(link)).
+        const ws = sp.join(root, 'ws');
+        const pkgA = sp.join(root, 'pkg-a');
+        const pkgB = sp.join(root, 'pkg-b');
+        await mkdir(ws, { recursive: true });
+        await mkdir(pkgA, { recursive: true });
+        await mkdir(pkgB, { recursive: true });
+        await symlink(shared, sp.join(pkgA, 'shared'));
+        await symlink(shared, sp.join(pkgB, 'shared'));
+        await symlink(pkgA, sp.join(ws, 'a'));
+        await symlink(pkgB, sp.join(ws, 'b'));
+
+        const nestedAdded: string[] = [];
+        const nestedWatcher = cwatch(ws, { backend: 'native', atomic: false });
+        nestedWatcher.on(EV.ADD, (path) => nestedAdded.push(path));
+        await waitForWatcher(nestedWatcher);
+        ok(nestedAdded.includes(sp.join(ws, 'a', 'shared', 'item.txt')));
+        ok(nestedAdded.includes(sp.join(ws, 'b', 'shared', 'item.txt')));
+        await nestedWatcher.close();
+      });
+
+      it('should not loop infinitely when watching a missing file inside an unreadable directory', async () => {
+        const root = dpath('unreadable-missing');
+        const locked = sp.join(root, 'locked');
+        await mkdir(locked, { recursive: true });
+        const missing = sp.join(locked, 'missing.txt');
+
+        let watchCalls = 0;
+        const errors: unknown[] = [];
+        backendTesting.setNativeWatchFactory((watchPath, _options, _listener) => {
+          if (sp.resolve(watchPath) === sp.resolve(locked)) {
+            watchCalls += 1;
+            throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+          }
+          return createFakeNativeWatcher();
+        });
+        try {
+          const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+          WATCHERS.push(watcher);
+          watcher.on(EV.ERROR, (err) => errors.push(err));
+          const ready = new Promise<void>((resolve) => watcher.once(EV.READY, resolve));
+          watcher.add(missing);
+          await ready;
+          equal(watchCalls, 1);
+          equal(errors.length, 1);
+          await watcher.close();
+        } finally {
+          backendTesting.setNativeWatchFactory();
+        }
+
+        if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+          await chmod(locked, 0o000);
+          try {
+            const realErrors: unknown[] = [];
+            const realWatcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+            WATCHERS.push(realWatcher);
+            realWatcher.on(EV.ERROR, (err) => realErrors.push(err));
+            const ready = new Promise<void>((resolve) => realWatcher.once(EV.READY, resolve));
+            realWatcher.add(missing);
+            await ready;
+            ok(realErrors.length >= 1 && realErrors.length <= 2);
+            await realWatcher.close();
+          } finally {
+            await chmod(locked, 0o700);
+          }
+        }
+      });
+
       it('should stop subdirectory self-cycles on first hop under native-recursive', async () => {
         const root = dpath('recursive-sub-cycle');
         const sub = sp.join(root, 'sub');

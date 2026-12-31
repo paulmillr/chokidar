@@ -428,15 +428,16 @@ export class TreeState {
   }
 
   /**
-   * Bounds repeated symlink expansions into the same canonical directory target so
-   * acyclic symlink DAGs stay linear in real directories instead of blowing up
-   * exponentially. Top-level aliases allow up to `MAX_SYMLINK_TARGET_ALIASES`;
-   * once traversal has already crossed a symlink, each target expands at most once.
+   * Bounds chained symlink expansions (`symlinkDepth >= 1`) into the same
+   * canonical directory target so acyclic symlink DAGs stay linear in real
+   * directories without suppressing explicit roots, 1st-hop aliases, or
+   * small legitimate nested aliases (e.g. monorepo workspace links).
    */
-  canFollowSymlinkTarget(targetKey: string, logicalKey: string, nested: boolean): boolean {
+  canFollowSymlinkTarget(targetKey: string, logicalKey: string, symlinkDepth: number): boolean {
+    if (symlinkDepth <= 0) return true;
     const aliases = this.followedSymlinkTargets.get(targetKey);
     if (!aliases || aliases.has(logicalKey)) return true;
-    const limit = nested ? 1 : MAX_SYMLINK_TARGET_ALIASES;
+    const limit = symlinkDepth === 1 ? MAX_SYMLINK_TARGET_ALIASES : 1;
     return aliases.size < limit;
   }
 

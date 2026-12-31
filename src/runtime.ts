@@ -245,9 +245,16 @@ export function numberStats(stats: Stats): Stats {
   }
   return result as unknown as Stats;
 }
+const FLATTEN_STRING_RE = /(?!)/;
 export function logicalPathKey(path: Path): LogicalPathKey {
+  if (!isWindows && isCleanPosixPath(path) && (path.length === 1 || !path.endsWith('/'))) {
+    // Flatten V8 ConsString trees from path.join/resolve before retaining as Map keys.
+    return path.replace(FLATTEN_STRING_RE, '') as LogicalPathKey;
+  }
   const resolved = sp.resolve(path);
-  return (isWindows ? resolved.replace(BACK_SLASH_RE, '/') : resolved) as LogicalPathKey;
+  return (
+    isWindows ? resolved.replace(BACK_SLASH_RE, '/') : resolved.replace(FLATTEN_STRING_RE, '')
+  ) as LogicalPathKey;
 }
 function isInsideRelativePath(relative: string): boolean {
   return relative !== '..' && !relative.startsWith(`..${sp.sep}`) && !sp.isAbsolute(relative);
@@ -329,8 +336,8 @@ export class WatchHelper {
   /** Set when a directory is observed only for a directly watched symlink inside it. */
   linkParent?: boolean;
   recursiveDisabled?: boolean;
-  /** Set once traversal has descended through at least one followed directory symlink. */
-  followedSymlink?: boolean;
+  /** Number of discovered directory symlinks crossed below a watched root. */
+  symlinkDepth = 0;
   observationTrigger?: NativeTrigger;
   realpathAncestry: Set<string>;
   pathGeneration: number;
@@ -349,7 +356,7 @@ export class WatchHelper {
     const helper = new WatchHelper(path, this.followSymlinks, this.context);
     helper.recursiveRoot = this.recursiveRoot;
     helper.recursiveDisabled = this.recursiveDisabled;
-    helper.followedSymlink = this.followedSymlink;
+    helper.symlinkDepth = this.symlinkDepth;
     helper.observationTrigger = this.observationTrigger;
     helper.realpathAncestry = new Set(this.realpathAncestry);
     helper.pathGeneration = this.pathGeneration;

@@ -16,6 +16,8 @@ import {
   isCleanPosixPath,
   isSameOrInside,
   isStrictlyInside,
+  isWindows,
+  logicalPathKey,
   normalizePath,
   WatchHelper,
 } from './runtime.js';
@@ -91,6 +93,17 @@ export function registerArchitectureTests(reportTestFailure: (error: unknown) =>
       equal(isCleanPosixPath('/a/./b'), false);
       equal(isCleanPosixPath('/a/../b'), false);
       equal(isCleanPosixPath('//unc/share'), false);
+      for (const candidate of [
+        '/',
+        '/a/.config/..c',
+        '/a/b/',
+        '/a/./b/../c',
+        '/a/b\\c',
+        'relative/child',
+      ]) {
+        const expected = sp.resolve(candidate);
+        equal(logicalPathKey(candidate), isWindows ? expected.replace(/\\/g, '/') : expected);
+      }
     });
 
     it('normalizes current-directory spellings without rewriting literal backslashes in WatchHelper', () => {
