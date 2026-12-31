@@ -260,10 +260,10 @@ function waitForEvents(watcher: chokidar.FSWatcher, count: number) {
 function runTests(baseopts: chokidar.ChokidarOptions) {
   let macosFswatch = isMacos && !baseopts.usePolling;
   let options: chokidar.ChokidarOptions;
-  USE_SLOW_DELAY = macosFswatch ? 100 : undefined;
   baseopts.persistent = true;
 
   beforeEach(function clean() {
+    USE_SLOW_DELAY = macosFswatch ? 100 : undefined;
     options = {};
     Object.keys(baseopts).forEach((key) => {
       (options as Record<PropertyKey, unknown>)[key] =
@@ -283,6 +283,7 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
       rawSpy = createSpy<FSWatcherEventMap['raw'], void>(function rawSpy() {});
       watcher = cwatch(currentDir, options).on(EV.READY, readySpy).on(EV.RAW, rawSpy);
       await waitForWatcher(watcher);
+      if (macosFswatch) await delay();
     });
     afterEach(async () => {
       await waitFor([readySpy]);
