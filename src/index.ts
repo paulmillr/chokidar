@@ -219,7 +219,7 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
       awaitWriteFinish:
         awf === true
           ? DEF_AWF
-          : typeof awf === 'object'
+          : awf !== null && typeof awf === 'object'
             ? Object.freeze({ ...DEF_AWF, ...awf })
             : false,
     };
