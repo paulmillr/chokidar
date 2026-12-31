@@ -4762,12 +4762,15 @@ export function registerV6Tests(context: TestHarness): void {
 
     it('should bound native resubscribes on repeated handle failures and close cleanly when detached', async () => {
       await mkdir(context.currentDir, { recursive: true });
+      const targetKey = realpathSync.native(context.currentDir);
       let opened = 0;
       const watchers: ReturnType<typeof createFakeNativeWatcher>[] = [];
-      backendTesting.setNativeWatchFactory(() => {
-        opened += 1;
+      backendTesting.setNativeWatchFactory((watchPath) => {
         const fake = createFakeNativeWatcher();
-        watchers.push(fake);
+        if (realpathSync.native(watchPath) === targetKey) {
+          opened += 1;
+          watchers.push(fake);
+        }
         return fake;
       });
       const watcher = new chokidar.FSWatcher({ backend: 'native', ignoreInitial: true });
@@ -4786,9 +4789,16 @@ export function registerV6Tests(context: TestHarness): void {
           equal(await backendTesting.failNativeWatch(context.currentDir, failure), true);
         }
         equal(opened, 4);
-        equal(backendTesting.nativeResourceCount(), 0);
+        equal(
+          await backendTesting.failNativeWatch(
+            context.currentDir,
+            Object.assign(new Error('after detach'), { code: 'EIO' })
+          ),
+          false
+        );
         equal(errorSpy.callCount, 4);
         await watcher.close();
+        equal(backendTesting.nativeResourceCount(), 0);
       } finally {
         await watcher.close();
         backendTesting.setNativeWatchFactory();
