@@ -565,15 +565,21 @@ export function registerV6Tests(context: TestHarness): void {
         ignored: secretFile,
       });
       const events: Array<[EventName, string]> = [];
-      watcher.on(EV.ALL, (event, path) => events.push([event, path]));
+      const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+      watcher.on(EV.ALL, (event, path) => {
+        events.push([event, path]);
+        allSpy(event, path);
+      });
       await waitForWatcher(watcher);
       ok(events.some(([event, path]) => event === EV.ADD && path === linkedFile));
 
       events.length = 0;
       await rmr(externalPtr);
       await symlink(secretDir, externalPtr, isWindows ? 'junction' : 'dir');
+      if (isWindows) await delay(50);
       await write(sp.join(secretDir, 'other.txt'), 'trigger-dir-mtime');
-      await delay(300);
+      await waitFor([[allSpy, 1, [EV.ADD, sp.join(publicLink, 'other.txt')]]]);
+      await delay(100);
 
       // Rescan must re-resolve publicLink -> externalPtr -> secretDir and drop the now-ignored file.
       equal(internals(watcher).isIgnored(linkedFile, await lstat(linkedFile)), true);
