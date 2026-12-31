@@ -216,7 +216,11 @@ export function numberStats(stats: Stats): Stats {
   ];
   for (let i = 0; i < STATS_TIME_FIELDS.length; i++) {
     result[`${STATS_TIME_FIELDS[i]}Ms`] = times[i];
-    if (!HAS_STATS_DATE_GETTERS) result[STATS_TIME_FIELDS[i]] = new Date(Math.round(times[i]));
+  }
+  if (!HAS_STATS_DATE_GETTERS) {
+    for (let i = 0; i < STATS_TIME_FIELDS.length; i++) {
+      result[STATS_TIME_FIELDS[i]] = new Date(Math.round(times[i]));
+    }
   }
   return result as unknown as Stats;
 }
