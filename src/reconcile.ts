@@ -380,7 +380,8 @@ export class ObservationEngine {
     ) => void | Promise<void>,
     initialStats?: Stats,
     mapRelative = false,
-    queueScope: string = path
+    queueScope: string = path,
+    initialPollDelay?: number
   ): PathCloser | undefined {
     const opts = this.fsw.options;
     const absolutePath = sp.resolve(path);
@@ -414,7 +415,12 @@ export class ObservationEngine {
       const subscription = setPollingListener(
         path,
         absolutePath,
-        { interval, persistent: opts.persistent, followSymlinks: opts.followSymlinks },
+        {
+          interval,
+          persistent: opts.persistent,
+          followSymlinks: opts.followSymlinks,
+          initialDelay: initialPollDelay,
+        },
         this.fsw.scheduler,
         {
           publish: enqueue(isActive),
@@ -717,7 +723,15 @@ export class ObservationEngine {
             await this.addPathOnce(file, false, linkHelper, depth);
           }
         },
-        stats
+        stats,
+        false,
+        file,
+        !initialAdd &&
+          !this.fsw.options.awaitWriteFinish &&
+          stats.isFile() &&
+          statIdentity(stats).size === 0
+          ? 4
+          : undefined
       );
     }
     parent.add(basename);

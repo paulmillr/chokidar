@@ -492,6 +492,7 @@ type PollingSubscriptionOptions = {
   interval: number;
   persistent: boolean;
   followSymlinks: boolean;
+  initialDelay?: number;
 };
 type PollResource = SharedResourceState<PollSubscriber> & {
   followSymlinks: boolean;
@@ -588,7 +589,7 @@ async function pollResource(resource: PollResource): Promise<void> {
   }
 }
 
-function reconfigurePollResource(resource: PollResource): void {
+function reconfigurePollResource(resource: PollResource, initialDelay?: number): void {
   if (resource.state !== 'ACTIVE' || resource.subscribers.size === 0) return;
   const interval = Math.min(...[...resource.subscribers].map((s) => s.interval));
   const persistent = [...resource.subscribers].some((s) => s.persistent);
@@ -604,7 +605,10 @@ function reconfigurePollResource(resource: PollResource): void {
       setTimerPersistence(resource.timer, persistent);
     }
   } else if (!resource.inFlight) {
-    schedulePoll(resource);
+    schedulePoll(
+      resource,
+      initialDelay !== undefined ? Math.min(interval, initialDelay) : interval
+    );
   }
 }
 
@@ -638,7 +642,7 @@ export function setPollingListener(
     resource.baseline = initialStats;
   }
   attachSharedSubscriber(resource, subscriber);
-  reconfigurePollResource(resource);
+  reconfigurePollResource(resource, options.initialDelay);
 
   let closePromise: Promise<void> | undefined;
   const subscription: BackendSubscription = {

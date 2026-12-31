@@ -797,6 +797,7 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
           const spy = await aspy(watcher, EV.ALL);
           ok(calledWith(spy, [EV.ADD, watched === currentDir ? linkPath : watched]));
           if (watched === currentDir) {
+            await delay();
             await write(filePath, time());
             await waitFor([[spy, 1, [EV.CHANGE, filePath]]]);
           }
