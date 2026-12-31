@@ -357,14 +357,8 @@ export class WatchHelper {
     helper.observationTrigger = trigger;
     return helper;
   }
-  filterPath(entry: EntryInfo): boolean {
-    const stats = entry.stats ? (entry.stats = numberStats(entry.stats)) : undefined;
-    return stats?.isSymbolicLink()
-      ? this.filterDir(entry)
-      : this.context.isntIgnored(sp.join(this.watchPath, entry.path), stats);
-  }
-  filterDir(entry: EntryInfo): boolean {
-    const stats = entry.stats ? (entry.stats = numberStats(entry.stats)) : undefined;
-    return this.context.isntIgnored(sp.join(this.watchPath, entry.path), stats);
+  filterEntry(entry: EntryInfo): boolean {
+    if (entry.stats) entry.stats = numberStats(entry.stats);
+    return this.context.isntIgnored(sp.join(this.watchPath, entry.path), entry.stats);
   }
 }

@@ -4335,6 +4335,38 @@ export function registerV6Tests(context: TestHarness): void {
       }
     });
 
+    it('should report a rewrite after an empty overflow rescan and recreation', async () => {
+      const root = dpath('overflow-recreation');
+      await mkdir(root, { recursive: true });
+      const file = sp.join(root, 'tracked.txt');
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      const listed = new ListedFileSnapshots();
+      const scan = (initial = false) =>
+        state.handler.readDirectory(root, initial, helper, undefined, root, 0, listed);
+      const events: string[] = [];
+      watcher.on(EV.ALL, (event) => events.push(event));
+      // Only the rescans can report writes when the native callbacks were dropped.
+      backendTesting.setNativeWatchFactory(() => createFakeNativeWatcher());
+      try {
+        await write(file, 'one');
+        await scan(true);
+        await unlink(file);
+        await scan();
+        await write(file, 'recreated');
+        await scan();
+        deepEqual(events, [EV.ADD, EV.UNLINK, EV.ADD]);
+        await write(file, 'rewritten after recreation');
+        await scan();
+        deepEqual(events, [EV.ADD, EV.UNLINK, EV.ADD, EV.CHANGE]);
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
     it('should report writes to listed files whose callbacks overflowed', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const file = dpath('tracked.txt');

@@ -87,8 +87,9 @@ export class ListedFileSnapshots {
   private count = 0;
   private map?: Map<string, StatIdentity>;
 
-  isEmpty(): boolean {
-    return this.map ? this.map.size === 0 : this.count === 0;
+  hasListing(): boolean {
+    // Once materialized, the map stays authoritative even if pruning empties it.
+    return this.map !== undefined || this.count > 0;
   }
 
   append(item: string, stats: Stats): void {
@@ -751,15 +752,15 @@ export class ObservationEngine {
     const directoryKey = logicalPathKey(directory);
     const previous = this.fsw.tree.getDirectory(wh.watchPath);
     const current = new Set<string>();
-    const rescan = listed !== undefined && !listed.isEmpty();
+    const rescan = listed !== undefined && listed.hasListing();
     if (rescan) listed.prepareRescan();
 
+    // Only a requested child may reach user predicates in a targeted scan.
+    const filterEntry = (entry: EntryInfo) =>
+      (target === undefined || entry.path === target) && wh.filterEntry(entry);
     const stream = this.fsw.createScanStream(directory, {
-      // Only a requested child may reach user predicates in a targeted scan.
-      fileFilter: (entry: EntryInfo) =>
-        (target === undefined || entry.path === target) && wh.filterPath(entry),
-      directoryFilter: (entry: EntryInfo) =>
-        (target === undefined || entry.path === target) && wh.filterDir(entry),
+      fileFilter: filterEntry,
+      directoryFilter: filterEntry,
     });
     if (!stream) return;
     const scan = consumeDirectoryStream(stream, (entry) => {
@@ -927,8 +928,9 @@ export class ObservationEngine {
     const maxDepth = fsw.options.depth;
     const remainingDepth = maxDepth === undefined ? undefined : maxDepth - baseDepth;
     const stream = fsw.createScanStream(dir, {
-      fileFilter: (entry: EntryInfo) => wh.filterPath(entry),
-      directoryFilter: (entry: EntryInfo) => !entry.stats?.isSymbolicLink() && wh.filterDir(entry),
+      fileFilter: (entry: EntryInfo) => wh.filterEntry(entry),
+      directoryFilter: (entry: EntryInfo) =>
+        !entry.stats?.isSymbolicLink() && wh.filterEntry(entry),
       depth: remainingDepth,
     });
     if (!stream) return;
