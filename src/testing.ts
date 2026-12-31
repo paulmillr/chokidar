@@ -9,7 +9,7 @@ import {
   setRecursiveWatchFactoryForTests,
 } from './backend.js';
 import type { FSWatcher } from './index.js';
-import type { EventPolicy } from './policy.js';
+import type { EventPolicy, PathEventState, PendingChangeEmission, PendingWrite } from './policy.js';
 import type { ObservationEngine } from './reconcile.js';
 import type {
   EventName,
@@ -17,8 +17,6 @@ import type {
   NativeTrigger,
   Path,
   Scheduler,
-  Throttler,
-  ThrottleType,
   WatchHandlers,
 } from './runtime.js';
 import { logicalPathKey, type WatchHelper } from './runtime.js';
@@ -47,10 +45,10 @@ export type WatcherInternals = {
   reconciliation: ReconciliationQueue;
   pendingReconciliations: ReconciliationQueue['pending'];
   events: EventPolicy;
-  pendingWrites: EventPolicy['pendingWrites'];
-  pendingUnlinks: EventPolicy['pendingUnlinks'];
-  pendingChangeEmissions: EventPolicy['pendingChanges'];
-  throttled: Map<ThrottleType, Map<string, Throttler>>;
+  eventStates: EventPolicy['states'];
+  pendingWrites: Map<string, PendingWrite>;
+  pendingUnlinks: Map<string, Extract<PathEventState, { kind: 'pending-unlink' }>>;
+  pendingChangeEmissions: Map<string, PendingChangeEmission>;
   handler: ObservationEngine;
   scheduler: Scheduler;
   streams: Set<ReaddirpStream>;
@@ -80,12 +78,6 @@ export type WatcherInternals = {
     initialRecursive?: boolean
   ): void;
   directoryEntry(directory: string): DirEntry;
-  throttle(
-    actionType: ThrottleType,
-    path: Path,
-    timeout: number,
-    onRelease?: (suppressedCount: number) => void
-  ): Throttler | false;
   trackTask(task: Promise<unknown>): Promise<unknown>;
   enqueueReconciliation(
     scope: Path,
@@ -139,10 +131,28 @@ export function inspectWatcher(watcher: FSWatcher): WatcherInternals {
     reconciliation,
     pendingReconciliations: reconciliation.pending,
     events,
-    pendingWrites: events.pendingWrites,
-    pendingUnlinks: events.pendingUnlinks,
-    pendingChangeEmissions: events.pendingChanges,
-    throttled: events.throttled,
+    eventStates: events.states,
+    get pendingWrites(): Map<string, PendingWrite> {
+      const map = new Map<string, PendingWrite>();
+      for (const [key, state] of events.states) {
+        if (state.kind === 'awaiting-write-finish') map.set(key, state);
+      }
+      return map;
+    },
+    get pendingUnlinks(): Map<string, Extract<PathEventState, { kind: 'pending-unlink' }>> {
+      const map = new Map<string, Extract<PathEventState, { kind: 'pending-unlink' }>>();
+      for (const [key, state] of events.states) {
+        if (state.kind === 'pending-unlink') map.set(key, state);
+      }
+      return map;
+    },
+    get pendingChangeEmissions(): Map<string, PendingChangeEmission> {
+      const map = new Map<string, PendingChangeEmission>();
+      for (const [key, state] of events.states) {
+        if (state.kind === 'change-window') map.set(key, state);
+      }
+      return map;
+    },
     handler: internal.handler,
     scheduler: internal.scheduler,
     streams: internal.streams,
@@ -197,12 +207,6 @@ export function inspectWatcher(watcher: FSWatcher): WatcherInternals {
       initialRecursive?: boolean
     ): void => tree.recordObserved(path, stats, transition, trigger, initialRecursive),
     directoryEntry: (directory: string): DirEntry => tree.getDirectory(directory),
-    throttle: (
-      actionType: ThrottleType,
-      path: Path,
-      timeout: number,
-      onRelease?: (suppressedCount: number) => void
-    ): Throttler | false => events.throttle(actionType, path, timeout, onRelease),
     trackTask: (task: Promise<unknown>): Promise<unknown> => lifecycle.track(task),
     enqueueReconciliation: (
       scope: Path,

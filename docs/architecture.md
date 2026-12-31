@@ -83,10 +83,10 @@ inside a watched directory is a filtered child of that directory's subscription,
 watched file subscribes to its parent and filters its basename, and a followed file symlink
 subscribes to the target's parent and projects the candidate back to the logical link. A directly
 watched directory symlink also subscribes to the link's own parent, filtered to the link's name,
-because the directory handle follows the link and cannot report a retarget. A runtime
-handle error retires the shared handle and notifies every subscriber, including any that attached
-while the error was being classified; each re-subscribes (at most 3 times without an intervening
-event) and reconciles its path with a nameless invalidation.
+because the directory handle follows the link and cannot report a retarget. A runtime handle error detaches and retires the shared handle (`ACTIVE` -> `RETIRING` -> `CLOSED`)
+before async error classification so incoming subscribers open a fresh handle while existing
+subscribers are notified; each re-subscribes (at most 3 times without an intervening event) and
+reconciles its path with a nameless invalidation.
 
 **Native recursive.** `fs.watch(root, {recursive: true})` is a subscription topology, not a second
 transition engine. Only `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` latches "unsupported" process-wide,
@@ -128,11 +128,11 @@ deliver callbacks from ignored subtrees.
 
 Missing paths: a missing descendant climbs to the outermost missing ancestor so intermediate
 `unlinkDir` events are retained; a missing root climbs to its nearest existing parent and watches
-that parent for the basename to reappear. The same wait re-arms whenever a requested root
-disappears and climbs again if the watched parent itself disappears; its closer is keyed by the
-awaited path, not the parent. A new wait checks once for a target that appeared before it was
-subscribed. Exact subscriptions (an awaited basename, an explicitly watched file) reconcile only
-their own candidate and never rescan siblings.
+that parent for the basename to reappear, stepping down as intermediate ancestors appear. The same
+wait re-arms whenever a requested root disappears and climbs again if the watched parent itself
+disappears; its closer is keyed by the requested root path, not the climbed parent. A new wait
+checks once for a target that appeared before it was subscribed. Exact subscriptions (an awaited
+basename, an explicitly watched file) reconcile only their own candidate and never rescan siblings.
 
 A rescan removes a tracked entry missing from its listing only after `lstat` confirms it is gone:
 another queue may have added it after the listing, and readdirp reports unreadable entries as
@@ -167,8 +167,10 @@ closed/path-generation check -> Windows/cwd presentation -> pending write bump
   and a callback can stat in between (always on Windows with Node 22/24).
 - `removePath` is idempotent: it emits only for a tracked item, so concurrent removal paths cannot
   double-emit, while a path recreated in between is truthfully removed again.
-- `alwaysStat` fills missing stats; a stat failure suppresses that event and reports the error.
-- The `readdir`/`watch`/`add`/`remove` throttle types are legacy: queue coalescing replaced them.
+- Each path holds at most one active policy state (`held-add`, `pending-unlink`,
+  `awaiting-write-finish`, or `change-window`); transitioning supersedes and clears prior timers.
+- `alwaysStat` fills missing stats; a stat failure or concurrent removal suppresses that event
+  and reports errors.
 
 ## Ignores, depth, and symlinks
 

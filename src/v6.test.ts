@@ -1226,8 +1226,14 @@ export function registerV6Tests(context: TestHarness): void {
 
     it('should cancel pending policy timers on close', async () => {
       await mkdir(context.currentDir, { recursive: true });
-      const filePath = dpath('pending.txt');
-      await write(filePath, 'pending');
+      const unlinkPath = dpath('pending-unlink.txt');
+      const writePath = dpath('pending-write.txt');
+      const changePath = dpath('pending-change.txt');
+      await Promise.all([
+        write(unlinkPath, 'pending'),
+        write(writePath, 'pending'),
+        write(changePath, 'pending'),
+      ]);
       const scheduler = new VirtualScheduler();
       const watcher = new chokidar.FSWatcher(
         {
@@ -1238,25 +1244,33 @@ export function registerV6Tests(context: TestHarness): void {
       );
       WATCHERS.push(watcher);
 
-      await internals(watcher).emitEvent(EV.UNLINK, filePath);
-      internals(watcher).awaitWriteFinish(filePath, 1000, EV.ADD, () => {});
-      internals(watcher).throttle(EV.CHANGE, filePath, 1000);
+      await internals(watcher).emitEvent(EV.UNLINK, unlinkPath);
+      internals(watcher).awaitWriteFinish(writePath, 1000, EV.ADD, () => {});
+      await internals(watcher).emitEvent(EV.CHANGE, changePath);
       equal(internals(watcher).pendingUnlinks.size, 1);
       equal(internals(watcher).pendingWrites.size, 1);
-      ok(internals(watcher).throttled.size > 0);
+      equal(internals(watcher).pendingChangeEmissions.size, 1);
+      equal(internals(watcher).eventStates.size, 3);
       equal(scheduler.activeCount, 3);
 
       await watcher.close();
       equal(internals(watcher).pendingUnlinks.size, 0);
       equal(internals(watcher).pendingWrites.size, 0);
-      equal(internals(watcher).throttled.size, 0);
+      equal(internals(watcher).pendingChangeEmissions.size, 0);
+      equal(internals(watcher).eventStates.size, 0);
       equal(scheduler.activeCount, 0);
     });
 
     it('should cancel canonical policy timers on unwatch', async () => {
       await mkdir(context.currentDir, { recursive: true });
-      const filePath = dpath('unwatch-policy.txt');
-      await write(filePath, 'pending');
+      const unlinkPath = dpath('unwatch-unlink.txt');
+      const writePath = dpath('unwatch-write.txt');
+      const changePath = dpath('unwatch-change.txt');
+      await Promise.all([
+        write(unlinkPath, 'pending'),
+        write(writePath, 'pending'),
+        write(changePath, 'pending'),
+      ]);
       const scheduler = new VirtualScheduler();
       const watcher = new chokidar.FSWatcher(
         {
@@ -1268,23 +1282,17 @@ export function registerV6Tests(context: TestHarness): void {
       );
       WATCHERS.push(watcher);
 
-      await internals(watcher).emitEvent(EV.UNLINK, filePath);
-      internals(watcher).awaitWriteFinish(filePath, 1000, EV.ADD, () => {});
-      internals(watcher).throttle(EV.ADD, filePath, 1000);
-      internals(watcher).throttle(EV.CHANGE, filePath, 1000);
-      internals(watcher).throttle('watch', filePath, 1000);
-      internals(watcher).throttle('remove', filePath, 1000);
-      internals(watcher).throttle(
-        'readdir',
-        `${internals(watcher).logicalKey(sp.dirname(filePath))}\0${sp.basename(filePath)}`,
-        1000
-      );
-      equal(scheduler.activeCount, 7);
+      await internals(watcher).emitEvent(EV.UNLINK, unlinkPath);
+      internals(watcher).awaitWriteFinish(writePath, 1000, EV.ADD, () => {});
+      await internals(watcher).emitEvent(EV.CHANGE, changePath);
+      equal(scheduler.activeCount, 3);
 
-      watcher.unwatch(sp.basename(filePath));
+      watcher.unwatch([sp.basename(unlinkPath), sp.basename(writePath), sp.basename(changePath)]);
 
       equal(internals(watcher).pendingUnlinks.size, 0);
       equal(internals(watcher).pendingWrites.size, 0);
+      equal(internals(watcher).pendingChangeEmissions.size, 0);
+      equal(internals(watcher).eventStates.size, 0);
       equal(scheduler.activeCount, 0);
     });
 
@@ -4646,5 +4654,144 @@ export function registerV6Tests(context: TestHarness): void {
         }
       });
     }
+
+    it('should cancel superseded per-path policy timers and suppress in-flight alwaysStat after removal', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const filePath = dpath('single-state.txt');
+      await write(filePath, 'hello');
+      const scheduler = new VirtualScheduler();
+      const watcher = new chokidar.FSWatcher(
+        {
+          atomic: 1000,
+          alwaysStat: true,
+          awaitWriteFinish: { pollInterval: 1000, stabilityThreshold: 1000 },
+        },
+        scheduler
+      );
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+
+      // Transitioning pending-unlink -> awaiting-write-finish supersedes the unlink timer.
+      await state.emitEvent(EV.UNLINK, filePath);
+      equal(state.eventStates.get(logicalPathKey(filePath))?.kind, 'pending-unlink');
+      equal(scheduler.activeCount, 1);
+      state.awaitWriteFinish(filePath, 1000, EV.ADD, () => {});
+      equal(state.eventStates.get(logicalPathKey(filePath))?.kind, 'awaiting-write-finish');
+      equal(scheduler.activeCount, 1);
+
+      // Removing a path while alwaysStat is in flight cancels the stale emission.
+      state.events.cancelPath(filePath);
+      equal(scheduler.activeCount, 0);
+      const addSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, addSpy);
+      const pendingEmit = state.emitEvent(EV.ADD, filePath);
+      state.events.onPathRemoved(filePath);
+      await pendingEmit;
+      equal(addSpy.callCount, 0);
+    });
+
+    it('should close a multi-level missing root wait on unwatch and step down without adopting siblings', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const missingDeep = dpath('missing-a/missing-b/target.txt');
+      const watcher = cwatch(missingDeep, {
+        backend: 'native',
+        ignoreInitial: true,
+        atomic: false,
+      });
+      await waitForWatcher(watcher);
+      const state = internals(watcher);
+      ok(state.closers.has(logicalPathKey(missingDeep)));
+
+      watcher.unwatch(missingDeep);
+      equal(state.closers.size, 0);
+      await watcher.close();
+
+      // Now verify stepping down when intermediate ancestors appear: siblings are never adopted.
+      const stepWatcher = cwatch(missingDeep, {
+        backend: 'native',
+        ignoreInitial: true,
+        atomic: false,
+      });
+      await waitForWatcher(stepWatcher);
+      const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+      stepWatcher.on(EV.ALL, allSpy);
+
+      await mkdir(dpath('missing-a/missing-b'), { recursive: true });
+      await delay(150);
+      await write(dpath('missing-a/sibling-a.txt'), 'ignored sibling');
+      await write(dpath('missing-a/missing-b/sibling-b.txt'), 'ignored sibling');
+      await write(missingDeep, 'arrived');
+      await waitFor([[allSpy, 1, [EV.ADD, missingDeep]]]);
+      await delay(150);
+      deepEqual(
+        allSpy.calls.filter(([, path]) => path !== missingDeep),
+        []
+      );
+    });
+
+    it('should not leave a broken followed symlink stuck in symlinkPaths across rescans', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const target = dpath('later-target.txt');
+      const link = dpath('initially-broken-link.txt');
+      await symlink(target, link, 'file');
+      const watcher = cwatch(context.currentDir, {
+        backend: 'native',
+        followSymlinks: true,
+        ignoreInitial: false,
+        atomic: false,
+      });
+      await waitForWatcher(watcher);
+      const state = internals(watcher);
+      equal(state.symlinkPaths.has(logicalPathKey(link)), false);
+
+      const addSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, addSpy);
+      await write(target, 'now valid');
+      await state.handler.readDirectory(
+        context.currentDir,
+        false,
+        state.createHelper(context.currentDir),
+        undefined,
+        context.currentDir,
+        0
+      );
+      await waitFor([[addSpy, 1, [link]]]);
+      equal(state.symlinkPaths.get(logicalPathKey(link)), await realpath(target));
+    });
+
+    it('should bound native resubscribes on repeated handle failures and close cleanly when detached', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      let opened = 0;
+      const watchers: ReturnType<typeof createFakeNativeWatcher>[] = [];
+      backendTesting.setNativeWatchFactory(() => {
+        opened += 1;
+        const fake = createFakeNativeWatcher();
+        watchers.push(fake);
+        return fake;
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', ignoreInitial: true });
+      WATCHERS.push(watcher);
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ERROR, errorSpy);
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+        equal(opened, 1);
+
+        // 3 consecutive failures re-subscribe 3 times (4 opens total); 4th failure detaches.
+        for (let i = 0; i < 4; i++) {
+          const failure = Object.assign(new Error(`failure ${i}`), { code: 'EIO' });
+          equal(await backendTesting.failNativeWatch(context.currentDir, failure), true);
+        }
+        equal(opened, 4);
+        equal(backendTesting.nativeResourceCount(), 0);
+        equal(errorSpy.callCount, 4);
+        await watcher.close();
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
   });
 }

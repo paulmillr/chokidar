@@ -7,8 +7,10 @@ import {
   createSharedResourceState,
   detachSharedSubscriber,
   invalidateSharedResource,
+  retireSharedResource,
   selectBackend,
 } from './backend.js';
+import { ListedFileSnapshots } from './reconcile.js';
 import type { BackendResourceKey } from './runtime.js';
 import {
   isCleanPosixPath,
@@ -165,6 +167,52 @@ export function registerArchitectureTests(reportTestFailure: (error: unknown) =>
       closed += 1;
       equal(invalidateSharedResource(resource), undefined);
       equal(closed, 1);
+    });
+
+    it('detaches retiring shared resources from their registry before closing', () => {
+      const key = sp.resolve('/retiring-resource') as BackendResourceKey;
+      const resource = createSharedResourceState<string>(key, ['first', 'second']);
+      const registry = new Map([[key, resource]]);
+
+      equal(resource.state, 'ACTIVE');
+      equal(retireSharedResource(resource, registry), true);
+      equal(resource.state, 'RETIRING');
+      equal(registry.has(key), false);
+      equal(retireSharedResource(resource, registry), false);
+      equal(attachSharedSubscriber(resource, 'late'), false);
+      equal(detachSharedSubscriber(resource, 'first'), 'remaining');
+      deepEqual(invalidateSharedResource(resource), ['second']);
+      equal(resource.state, 'CLOSED');
+      equal(detachSharedSubscriber(resource, 'second'), undefined);
+    });
+
+    it('keeps ListedFileSnapshots consistent across compact and map mode transitions', () => {
+      const snapshots = new ListedFileSnapshots();
+      const fakeStats = (size: number) =>
+        ({
+          size,
+          mtimeMs: size * 10,
+          ino: 1,
+          mode: 0o100644,
+        }) as unknown as import('node:fs').Stats;
+
+      equal(snapshots.hasListing(), false);
+      snapshots.append('a.txt', fakeStats(10));
+      equal(snapshots.hasListing(), true);
+      deepEqual([...snapshots.keys()], ['a.txt']);
+
+      // update() auto-materializes from compact mode without throwing
+      const previous = snapshots.update('a.txt', 20, 200, 1, 0o100644);
+      equal(previous?.size, 10);
+      // append() after materialization writes into the map instead of dead arrays
+      snapshots.append('b.txt', fakeStats(30));
+      deepEqual([...snapshots.keys()].sort(), ['a.txt', 'b.txt']);
+
+      snapshots.prune(new Set(['b.txt']));
+      deepEqual([...snapshots.keys()], ['b.txt']);
+      snapshots.clear();
+      equal(snapshots.hasListing(), false);
+      deepEqual([...snapshots.keys()], []);
     });
   });
 }

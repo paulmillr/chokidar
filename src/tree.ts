@@ -281,7 +281,9 @@ export class DirEntry {
 export class TreeState {
   readonly watched: Map<string, DirEntry> = new Map();
   readonly observed: Map<string, ObservedPathFact> = new Map();
-  readonly symlinkPaths: Map<Path, string | boolean> = new Map();
+  readonly symlinkPaths: Map<Path, string> = new Map();
+  /** Transient guard preventing concurrent scans from following the same symlink twice. */
+  readonly resolvingSymlinks: Set<Path> = new Set();
   readonly recursiveRoots: Set<string> = new Set();
   private readonly observesNative: () => boolean;
 
@@ -426,6 +428,7 @@ export class TreeState {
     this.watched.clear();
     this.observed.clear();
     this.symlinkPaths.clear();
+    this.resolvingSymlinks.clear();
     this.recursiveRoots.clear();
   }
 }

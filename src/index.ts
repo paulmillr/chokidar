@@ -808,14 +808,10 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     if (this.tree.symlinkPaths.has(logicalKey)) {
       this.tree.symlinkPaths.delete(logicalKey);
     }
+    this.tree.resolvingSymlinks.delete(logicalKey);
 
     // If we wait for this file to be fully written, cancel the wait.
-    const pendingWrite = this.events.pendingWrites.get(logicalKey);
-    let suppressEvent = false;
-    if (this.options.awaitWriteFinish && pendingWrite) {
-      const event = pendingWrite.cancelWait();
-      suppressEvent = event === EV.ADD;
-    }
+    const suppressEvent = this.events.onPathRemoved(path);
 
     // Drop the entry if what got removed was a watched directory
     this.tree.watched.delete(logicalKey);
@@ -866,6 +862,9 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
       }
       for (const key of this.tree.symlinkPaths.keys()) {
         if (contains(key)) this.tree.symlinkPaths.delete(key);
+      }
+      for (const key of this.tree.resolvingSymlinks) {
+        if (contains(key)) this.tree.resolvingSymlinks.delete(key);
       }
       this.events.cancelWhere(contains);
       this.reconciliation.forgetPending(

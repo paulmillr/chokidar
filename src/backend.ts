@@ -27,11 +27,13 @@ import {
   type WatchHandlers,
 } from './runtime.js';
 
+export type SharedResourceLifecycle = 'ACTIVE' | 'RETIRING' | 'CLOSED';
+
 export type SharedResourceState<Subscriber> = {
   readonly resource: BackendResourceKey;
   readonly generation: number;
   readonly subscribers: Set<Subscriber>;
-  closed: boolean;
+  state: SharedResourceLifecycle;
 };
 
 let nextGeneration = 0;
@@ -49,7 +51,7 @@ export function createSharedResourceState<Subscriber>(
     resource,
     generation: allocateSharedResourceGeneration(),
     subscribers: new Set(subscribers),
-    closed: false,
+    state: 'ACTIVE',
   };
 }
 
@@ -57,7 +59,7 @@ export function attachSharedSubscriber<Subscriber>(
   resource: SharedResourceState<Subscriber>,
   subscriber: Subscriber
 ): boolean {
-  if (resource.closed) return false;
+  if (resource.state !== 'ACTIVE') return false;
   resource.subscribers.add(subscriber);
   return true;
 }
@@ -66,16 +68,31 @@ export function detachSharedSubscriber<Subscriber>(
   resource: SharedResourceState<Subscriber>,
   subscriber: Subscriber
 ): 'remaining' | 'last' | undefined {
-  if (resource.closed || !resource.subscribers.delete(subscriber)) return;
+  if (resource.state === 'CLOSED' || !resource.subscribers.delete(subscriber)) return;
   return resource.subscribers.size > 0 ? 'remaining' : 'last';
+}
+
+/**
+ * Transitions an active resource to `RETIRING` and detaches it from its
+ * registry so incoming subscribers open a fresh handle while final error
+ * classification or teardown drains.
+ */
+export function retireSharedResource<Subscriber, Resource extends SharedResourceState<Subscriber>>(
+  resource: Resource,
+  registry?: Map<BackendResourceKey, Resource>
+): boolean {
+  if (resource.state !== 'ACTIVE') return false;
+  resource.state = 'RETIRING';
+  if (registry?.get(resource.resource) === resource) registry.delete(resource.resource);
+  return true;
 }
 
 /** Invalidates exactly this resource generation and returns its subscribers. */
 export function invalidateSharedResource<Subscriber>(
   resource: SharedResourceState<Subscriber>
 ): readonly Subscriber[] | undefined {
-  if (resource.closed) return;
-  resource.closed = true;
+  if (resource.state === 'CLOSED') return;
+  resource.state = 'CLOSED';
   const subscribers = [...resource.subscribers];
   resource.subscribers.clear();
   return subscribers;
@@ -297,7 +314,7 @@ export function subscribeRecursiveNative(
         { persistent, recursive: true },
         (rawEvent, relativePath) => {
           const active = created;
-          if (!active || active.closed) return;
+          if (!active || active.state !== 'ACTIVE') return;
           // A late callback from a retired handle must not reach a replacement generation.
           if (RecursiveWatchInstances.get(resourceKey) !== active) return;
           const trigger: NativeTrigger = {
@@ -322,10 +339,7 @@ export function subscribeRecursiveNative(
       return { kind: 'failed', error };
     }
     created = resource = {
-      resource: resourceKey,
-      generation: allocateSharedResourceGeneration(),
-      subscribers: new Set(),
-      closed: false,
+      ...createSharedResourceState<RecursiveNativeSubscriber>(resourceKey),
       watcher,
       sequence: 0,
     };
@@ -375,9 +389,15 @@ function publishNativeTrigger(
   rawEvent: WatchEventType,
   relativePath: string | null,
   emitRaw: boolean,
-  rawRelativePath = relativePath
+  rawRelativePath = relativePath,
+  allowRetiring = false
 ): void {
-  if (cont.closed || FsWatchInstances.get(cont.resource) !== cont) return;
+  if (cont.state === 'CLOSED') return;
+  if (cont.state === 'RETIRING') {
+    if (!allowRetiring) return;
+  } else if (FsWatchInstances.get(cont.resource) !== cont) {
+    return;
+  }
   const trigger: NativeTrigger = {
     kind: 'native',
     resource: cont.resource,
@@ -395,13 +415,12 @@ function publishNativeTrigger(
 }
 
 function broadcastNativeError(cont: FsWatchContainer, error: unknown): void {
-  if (cont.closed || FsWatchInstances.get(cont.resource) !== cont) return;
+  if (cont.state === 'CLOSED') return;
+  if (cont.state === 'ACTIVE' && FsWatchInstances.get(cont.resource) !== cont) return;
   cont.subscribers.forEach((subscriber) => subscriber.errHandler(error));
 }
 
 function closeFailedNativeResource(cont: FsWatchContainer, error: unknown): void {
-  // Subscribers that attached while the error was being classified are retired
-  // too, so every one of them learns that its subscription is gone.
   const subscribers = invalidateWatcherResource<NativeSubscriber, FsWatchContainer>(
     cont,
     FsWatchInstances
@@ -414,6 +433,9 @@ async function handleNativeError(
   cont: FsWatchContainer,
   error: Error & { code: string }
 ): Promise<void> {
+  // Detach from the registry before async classification so new subscribers
+  // open a fresh handle instead of attaching to a dying one.
+  if (!retireSharedResource(cont, FsWatchInstances)) return;
   // Workaround for https://github.com/joyent/node/issues/4337
   if (isWindows && error.code === 'EPERM') {
     try {
@@ -426,7 +448,7 @@ async function handleNativeError(
       // each subscriber can reconcile the path before the unusable shared
       // handle is discarded. If the path still exists, reconciliation is a
       // harmless refresh and preserves the historical error suppression.
-      publishNativeTrigger(cont, 'rename', null, false);
+      publishNativeTrigger(cont, 'rename', null, false, null, true);
     }
   } else {
     broadcastNativeError(cont, error);
@@ -454,7 +476,7 @@ async function retireIfSelfRemoved(cont: FsWatchContainer, nativePath: string): 
     // Deleted and not recreated: subscribers reconcile the removal themselves.
     return;
   }
-  if (cont.closed || FsWatchInstances.get(cont.resource) !== cont) return;
+  if (cont.state !== 'ACTIVE' || FsWatchInstances.get(cont.resource) !== cont) return;
   closeFailedNativeResource(cont, new Error(`Watched directory was replaced: ${nativePath}`));
 }
 
@@ -480,10 +502,7 @@ function createNativeContainer(
   );
   if (!watcher) return;
   cont = {
-    resource: resourceKey,
-    generation: allocateSharedResourceGeneration(),
-    subscribers: new Set([subscriber]),
-    closed: false,
+    ...createSharedResourceState<NativeSubscriber>(resourceKey, [subscriber]),
     watcher,
     sequence: 0,
   };
@@ -545,17 +564,26 @@ type PollingSubscriptionOptions = Pick<PollSubscriber, 'interval' | 'persistent'
   followSymlinks: boolean;
 };
 
+type PollLoopState =
+  | { phase: 'idle' }
+  | { phase: 'scheduled'; timer: SchedulerTimer }
+  | { phase: 'polling'; inFlight: Promise<void> }
+  | { phase: 'draining'; inFlight: Promise<void> }
+  | { phase: 'stopped' };
+
+type PollBaseline = { kind: 'unprimed' } | { kind: 'observed'; observation: PollObservation };
+
+type DirectoryRecheckState = { kind: 'idle' } | { kind: 'armed'; dueAt: number };
+
 type PollResource = SharedResourceState<PollSubscriber> & {
   followSymlinks: boolean;
   scheduler: Scheduler;
   interval: number;
   persistent: boolean;
-  previous?: PollObservation;
-  timer?: SchedulerTimer;
-  running: boolean;
+  baseline: PollBaseline;
+  loop: PollLoopState;
+  recheck: DirectoryRecheckState;
   sequence: number;
-  currentPoll?: Promise<void>;
-  directoryReplayAt?: number;
 };
 
 const MISSING_POLL_OBSERVATION: MissingPollObservation = Object.freeze({ missing: true });
@@ -586,33 +614,26 @@ function observationsDiffer(previous: PollObservation, current: PollObservation)
   );
 }
 
-function setTimerPersistence(resource: PollResource): void {
-  if (!resource.timer) return;
-  if (resource.persistent) resource.timer.ref();
-  else resource.timer.unref();
+function setTimerPersistence(timer: SchedulerTimer, persistent: boolean): void {
+  if (persistent) timer.ref();
+  else timer.unref();
 }
 
 function schedulePoll(resource: PollResource, delay = resource.interval): void {
-  if (resource.closed || resource.subscribers.size === 0) return;
-  resource.timer = resource.scheduler.setTimeout(() => {
-    resource.timer = undefined;
-    const currentPoll = pollResource(resource);
-    resource.currentPoll = currentPoll;
-    void currentPoll.then(
-      () => {
-        if (resource.currentPoll === currentPoll) resource.currentPoll = undefined;
-      },
-      () => {
-        if (resource.currentPoll === currentPoll) resource.currentPoll = undefined;
-      }
-    );
+  if (resource.state !== 'ACTIVE' || resource.subscribers.size === 0) return;
+  if (resource.loop.phase !== 'idle') return;
+  const timer = resource.scheduler.setTimeout(() => {
+    if (resource.state !== 'ACTIVE' || resource.loop.phase !== 'scheduled') return;
+    let inFlight!: Promise<void>;
+    inFlight = pollResource(resource);
+    resource.loop = { phase: 'polling', inFlight };
   }, delay);
-  setTimerPersistence(resource);
+  resource.loop = { phase: 'scheduled', timer };
+  setTimerPersistence(timer, resource.persistent);
 }
 
 async function pollResource(resource: PollResource): Promise<void> {
-  if (resource.closed || resource.running || resource.subscribers.size === 0) return;
-  resource.running = true;
+  if (resource.state !== 'ACTIVE' || resource.subscribers.size === 0) return;
   const startedAt = resource.scheduler.now();
   let current: PollObservation | undefined;
   try {
@@ -620,23 +641,23 @@ async function pollResource(resource: PollResource): Promise<void> {
   } catch (error) {
     if (isMissingError(error)) {
       current = MISSING_POLL_OBSERVATION;
-    } else {
+    } else if (resource.state === 'ACTIVE') {
       resource.subscribers.forEach((subscriber) => subscriber.errHandler(error));
     }
   }
 
-  if (!resource.closed && current) {
-    const previous = resource.previous;
-    resource.previous = current;
+  if (resource.state === 'ACTIVE' && current) {
+    const previous =
+      resource.baseline.kind === 'observed' ? resource.baseline.observation : undefined;
+    resource.baseline = { kind: 'observed', observation: current };
     const now = resource.scheduler.now();
-    const changed = previous && observationsDiffer(previous, current);
-    const directoryReplayDue =
-      resource.directoryReplayAt !== undefined && now >= resource.directoryReplayAt;
+    const changed = previous !== undefined && observationsDiffer(previous, current);
+    const directoryReplayDue = resource.recheck.kind === 'armed' && now >= resource.recheck.dueAt;
     if (!isMissingObservation(current) && current.isDirectory()) {
-      if (changed) resource.directoryReplayAt = now + POLL_DIRECTORY_RECHECK_DELAY;
-      else if (directoryReplayDue) resource.directoryReplayAt = undefined;
+      if (changed) resource.recheck = { kind: 'armed', dueAt: now + POLL_DIRECTORY_RECHECK_DELAY };
+      else if (directoryReplayDue) resource.recheck = { kind: 'idle' };
     } else {
-      resource.directoryReplayAt = undefined;
+      resource.recheck = { kind: 'idle' };
     }
     if (previous && (changed || directoryReplayDue)) {
       const trigger: PollTrigger = {
@@ -654,28 +675,32 @@ async function pollResource(resource: PollResource): Promise<void> {
     }
   }
 
-  resource.running = false;
-  if (!resource.closed && resource.subscribers.size > 0) {
+  if (resource.state === 'ACTIVE' && resource.subscribers.size > 0) {
+    resource.loop = { phase: 'idle' };
     const elapsed = resource.scheduler.now() - startedAt;
     schedulePoll(resource, Math.max(0, resource.interval - elapsed));
+  } else if (resource.loop.phase === 'polling') {
+    resource.loop = { phase: 'stopped' };
   }
 }
 
 function reconfigurePollResource(resource: PollResource): void {
-  if (resource.closed || resource.subscribers.size === 0) return;
+  if (resource.state !== 'ACTIVE' || resource.subscribers.size === 0) return;
   const interval = Math.min(...[...resource.subscribers].map((subscriber) => subscriber.interval));
   const persistent = [...resource.subscribers].some((subscriber) => subscriber.persistent);
   const intervalChanged = resource.interval !== interval;
   resource.interval = interval;
   resource.persistent = persistent;
 
-  if (resource.timer && intervalChanged) {
-    resource.scheduler.clearTimeout(resource.timer);
-    resource.timer = undefined;
-    schedulePoll(resource);
-  } else if (resource.timer) {
-    setTimerPersistence(resource);
-  } else if (!resource.running) {
+  if (resource.loop.phase === 'scheduled') {
+    if (intervalChanged) {
+      resource.scheduler.clearTimeout(resource.loop.timer);
+      resource.loop = { phase: 'idle' };
+      schedulePoll(resource);
+    } else {
+      setTimerPersistence(resource.loop.timer, resource.persistent);
+    }
+  } else if (resource.loop.phase === 'idle') {
     schedulePoll(resource);
   }
 }
@@ -701,53 +726,58 @@ export function setPollingListener(
     instances.set(resourceKey, resources);
   }
   let resource = resources.get(scheduler);
-  if (!resource) {
+  if (!resource || resource.state !== 'ACTIVE') {
     resource = {
-      resource: resourceKey,
-      generation: allocateSharedResourceGeneration(),
+      ...createSharedResourceState<PollSubscriber>(resourceKey),
       scheduler,
       followSymlinks: options.followSymlinks,
-      subscribers: new Set(),
       interval: options.interval,
       persistent: options.persistent,
-      previous: initialStats,
-      running: false,
-      closed: false,
+      baseline: initialStats
+        ? { kind: 'observed', observation: initialStats }
+        : { kind: 'unprimed' },
+      loop: { phase: 'idle' },
+      recheck: { kind: 'idle' },
       sequence: 0,
     };
     resources.set(scheduler, resource);
-  } else if (!resource.previous && initialStats) {
-    resource.previous = initialStats;
+  } else if (resource.baseline.kind === 'unprimed' && initialStats) {
+    resource.baseline = { kind: 'observed', observation: initialStats };
   }
-  resource.subscribers.add(subscriber);
+  attachSharedSubscriber(resource, subscriber);
   reconfigurePollResource(resource);
 
-  let closed = false;
   let closePromise: Promise<void> | undefined;
   const subscription: BackendSubscription = {
     resource: resourceKey,
     close: () => {
       if (closePromise) return closePromise;
       closePromise = (async () => {
-        if (closed) return;
-        closed = true;
-        resource.subscribers.delete(subscriber);
-        if (resource.subscribers.size > 0) {
+        const remaining = detachSharedSubscriber(resource, subscriber);
+        if (remaining === 'remaining') {
           reconfigurePollResource(resource);
           return;
         }
-        if (resource.closed) return;
-        resource.closed = true;
-        if (resource.timer) resource.scheduler.clearTimeout(resource.timer);
-        resource.timer = undefined;
+        if (remaining !== 'last') return;
         const currentResources = instances.get(resourceKey);
         if (currentResources?.get(scheduler) === resource) {
           currentResources.delete(scheduler);
           if (currentResources.size === 0) instances.delete(resourceKey);
         }
-        if (resource.currentPoll) {
-          await Promise.allSettled([resource.currentPoll]);
+        if (resource.loop.phase === 'scheduled') {
+          resource.scheduler.clearTimeout(resource.loop.timer);
+          resource.loop = { phase: 'stopped' };
+          invalidateSharedResource(resource);
+          return;
         }
+        if (resource.loop.phase === 'polling') {
+          const inFlight = resource.loop.inFlight;
+          retireSharedResource(resource);
+          resource.loop = { phase: 'draining', inFlight };
+          await Promise.allSettled([inFlight]);
+        }
+        resource.loop = { phase: 'stopped' };
+        invalidateSharedResource(resource);
       })();
       return closePromise;
     },
