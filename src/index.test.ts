@@ -1229,6 +1229,7 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
       options.atomic = false;
       const watcher = cwatch(linkedDir, options);
       const spy = await aspy(watcher, EV.ALL);
+      await delay();
       const retarget = async (target: string) => {
         await symlink(target, `${linkedDir}-next`);
         await rename(`${linkedDir}-next`, linkedDir);
@@ -1236,6 +1237,7 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
 
       await retarget(dpath('subdir'));
       await waitFor([[spy, 1, [EV.ADD, sp.join(linkedDir, 'add.txt')]]]);
+      await delay();
       await write(dpath('subdir/add.txt'), time());
       await waitFor([[spy, 1, [EV.CHANGE, sp.join(linkedDir, 'add.txt')]]]);
 
