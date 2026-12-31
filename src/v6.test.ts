@@ -4714,11 +4714,12 @@ export function registerV6Tests(context: TestHarness): void {
         atomic: false,
       });
       await waitForWatcher(stepWatcher);
+      if (isMacos) await delay(200);
       const allSpy = createSpy<FSWatcherEventMap['all'], void>();
       stepWatcher.on(EV.ALL, allSpy);
 
       await mkdir(dpath('missing-a/missing-b'), { recursive: true });
-      await delay(150);
+      await delay(isMacos ? 300 : 150);
       await write(dpath('missing-a/sibling-a.txt'), 'ignored sibling');
       await write(dpath('missing-a/missing-b/sibling-b.txt'), 'ignored sibling');
       await write(missingDeep, 'arrived');

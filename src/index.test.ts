@@ -1748,7 +1748,16 @@ function runTests(baseopts: chokidar.ChokidarOptions) {
         await symlink(secretDir, lateLink, isWindows ? 'junction' : 'dir');
         if (isWindows) {
           await rmr(swapLink);
-          await symlink(secretDir, swapLink, 'junction');
+          await waitFor([[spy, 1, [EV.UNLINK_DIR, swapLink]]]);
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await symlink(secretDir, swapLink, 'junction');
+              break;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'EBUSY' || attempt >= 20) throw error;
+              await delay(50);
+            }
+          }
         } else {
           const tempLink = sp.join(publicDir, 'tmp-swap');
           await symlink(secretDir, tempLink, 'dir');
