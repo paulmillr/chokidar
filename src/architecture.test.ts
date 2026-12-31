@@ -7,10 +7,20 @@ import {
   createSharedResourceState,
   detachSharedSubscriber,
   invalidateSharedResource,
+  retireSharedResource,
   selectBackend,
 } from './backend.js';
+import { ListedFileSnapshots } from './reconcile.js';
 import type { BackendResourceKey } from './runtime.js';
-import { isSameOrInside, isStrictlyInside, normalizePath, WatchHelper } from './runtime.js';
+import {
+  isCleanPosixPath,
+  isSameOrInside,
+  isStrictlyInside,
+  isWindows,
+  logicalPathKey,
+  normalizePath,
+  WatchHelper,
+} from './runtime.js';
 import { LifecycleScope, resolveRecursiveCandidate } from './tree.js';
 
 export function registerArchitectureTests(reportTestFailure: (error: unknown) => never): void {
@@ -63,6 +73,51 @@ export function registerArchitectureTests(reportTestFailure: (error: unknown) =>
     it('normalizes separators while preserving UNC roots', () => {
       equal(normalizePath('folder\\child\\..\\file.txt'), 'folder/file.txt');
       equal(normalizePath('//server/share/folder'), '//server/share/folder');
+      equal(
+        normalizePath('/home/user/.config/..child/file.txt'),
+        '/home/user/.config/..child/file.txt'
+      );
+      equal(normalizePath('/home/user/./file.txt'), '/home/user/file.txt');
+      equal(normalizePath('/home/user/../file.txt'), '/home/file.txt');
+      equal(normalizePath('/home/user/.'), '/home/user');
+      equal(normalizePath('/home/user/..'), '/home');
+      equal(normalizePath('/'), '/');
+      equal(normalizePath('/.'), '/');
+      equal(normalizePath('/..'), '/');
+      equal(normalizePath('/a/.b/'), '/a/.b/');
+      equal(isCleanPosixPath('/'), true);
+      equal(isCleanPosixPath('/a/.config/..c'), true);
+      equal(isCleanPosixPath('/a/.b/'), true);
+      equal(isCleanPosixPath('/.'), false);
+      equal(isCleanPosixPath('/..'), false);
+      equal(isCleanPosixPath('/a/./b'), false);
+      equal(isCleanPosixPath('/a/../b'), false);
+      equal(isCleanPosixPath('//unc/share'), false);
+      for (const candidate of [
+        '/',
+        '/a/.config/..c',
+        '/a/b/',
+        '/a/./b/../c',
+        '/a/b\\c',
+        'relative/child',
+      ]) {
+        const expected = sp.resolve(candidate);
+        equal(logicalPathKey(candidate), isWindows ? expected.replace(/\\/g, '/') : expected);
+      }
+    });
+
+    it('normalizes current-directory spellings without rewriting literal backslashes in WatchHelper', () => {
+      equal(normalizePath('./'), '.');
+      equal(normalizePath('.\\'), '.');
+      equal(normalizePath('././'), '.');
+      equal(normalizePath('folder/../'), '.');
+      equal(normalizePath('folder/'), 'folder/');
+      equal(normalizePath('../'), '../');
+      equal(normalizePath('/'), '/');
+
+      const context = { capturePathGeneration: () => 0, isntIgnored: () => true };
+      equal(new WatchHelper('./.\\../neighbor.txt', true, context).watchPath, '.\\../neighbor.txt');
+      equal(new WatchHelper('.\\', true, context).watchPath !== '.', true);
     });
 
     it('keeps native observations local while preserving traversal state', () => {
@@ -125,6 +180,52 @@ export function registerArchitectureTests(reportTestFailure: (error: unknown) =>
       closed += 1;
       equal(invalidateSharedResource(resource), undefined);
       equal(closed, 1);
+    });
+
+    it('detaches retiring shared resources from their registry before closing', () => {
+      const key = sp.resolve('/retiring-resource') as BackendResourceKey;
+      const resource = createSharedResourceState<string>(key, ['first', 'second']);
+      const registry = new Map([[key, resource]]);
+
+      equal(resource.state, 'ACTIVE');
+      equal(retireSharedResource(resource, registry), true);
+      equal(resource.state, 'RETIRING');
+      equal(registry.has(key), false);
+      equal(retireSharedResource(resource, registry), false);
+      equal(attachSharedSubscriber(resource, 'late'), false);
+      equal(detachSharedSubscriber(resource, 'first'), 'remaining');
+      deepEqual(invalidateSharedResource(resource), ['second']);
+      equal(resource.state, 'CLOSED');
+      equal(detachSharedSubscriber(resource, 'second'), undefined);
+    });
+
+    it('keeps ListedFileSnapshots consistent across compact and map mode transitions', () => {
+      const snapshots = new ListedFileSnapshots();
+      const fakeStats = (size: number) =>
+        ({
+          size,
+          mtimeMs: size * 10,
+          ino: 1,
+          mode: 0o100644,
+        }) as unknown as import('node:fs').Stats;
+
+      equal(snapshots.hasListing(), false);
+      snapshots.append('a.txt', fakeStats(10));
+      equal(snapshots.hasListing(), true);
+      deepEqual([...snapshots.keys()], ['a.txt']);
+
+      // update() auto-materializes from compact mode without throwing
+      const previous = snapshots.update('a.txt', 20, 200, 1, 0o100644);
+      equal(previous?.size, 10);
+      // append() after materialization writes into the map instead of dead arrays
+      snapshots.append('b.txt', fakeStats(30));
+      deepEqual([...snapshots.keys()].sort(), ['a.txt', 'b.txt']);
+
+      snapshots.prune(new Set(['b.txt']));
+      deepEqual([...snapshots.keys()], ['b.txt']);
+      snapshots.clear();
+      equal(snapshots.hasListing(), false);
+      deepEqual([...snapshots.keys()], []);
     });
   });
 }

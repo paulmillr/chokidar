@@ -6,6 +6,7 @@ import {
   watch as nativeWatch,
   realpathSync,
   rmSync,
+  Stats,
   unlinkSync,
   unwatchFile,
   watchFile,
@@ -27,13 +28,16 @@ import * as sp from 'node:path';
 import type { EmitArgs, FSWatcherEventMap, Scheduler, SchedulerTimer } from './index.js';
 
 import * as chokidar from './index.js';
+import { ListedFileSnapshots } from './reconcile.js';
 import {
   type BackendResourceKey,
   EVENTS as EV,
   type EventName,
   isIBMi,
+  isLinux,
   isMacos,
   isWindows,
+  logicalPathKey,
   systemScheduler,
 } from './runtime.js';
 import {
@@ -328,10 +332,10 @@ export function registerV6Tests(context: TestHarness): void {
     it('should validate timing and depth options', () => {
       const invalid: chokidar.ChokidarOptions[] = [
         { backend: 'invalid' as never },
-        { pollingInterval: 0 },
-        { pollingBinaryInterval: Number.POSITIVE_INFINITY },
-        { interval: 0 },
-        { binaryInterval: Number.POSITIVE_INFINITY },
+        { backend: 'polling', pollingInterval: 0 },
+        { backend: 'polling', pollingBinaryInterval: Number.POSITIVE_INFINITY },
+        { backend: 'polling', interval: 0 },
+        { backend: 'polling', binaryInterval: Number.POSITIVE_INFINITY },
         { atomic: -1 },
         { atomic: Number.NaN },
         { atomic: 'invalid' as never },
@@ -350,11 +354,36 @@ export function registerV6Tests(context: TestHarness): void {
       equal(watcher.options.depth, 0);
     });
 
+    it('should default unusable polling intervals off the polling backend (#1497)', () => {
+      if (isIBMi) return true;
+      const previous = process.env.CHOKIDAR_USEPOLLING;
+      delete process.env.CHOKIDAR_USEPOLLING;
+      try {
+        const native = new chokidar.FSWatcher({
+          backend: 'native',
+          pollingInterval: 0,
+          pollingBinaryInterval: Number.NaN,
+        });
+        const auto = new chokidar.FSWatcher({ interval: 0, binaryInterval: -1 });
+        WATCHERS.push(native, auto);
+
+        for (const watcher of [native, auto]) {
+          equal(watcher.options.pollingInterval, 100);
+          equal(watcher.options.pollingBinaryInterval, 300);
+          equal(watcher.options.interval, 100);
+          equal(watcher.options.binaryInterval, 300);
+        }
+      } finally {
+        if (previous === undefined) delete process.env.CHOKIDAR_USEPOLLING;
+        else process.env.CHOKIDAR_USEPOLLING = previous;
+      }
+    });
+
     it('should reject an invalid CHOKIDAR_INTERVAL override', () => {
       const previous = process.env.CHOKIDAR_INTERVAL;
       process.env.CHOKIDAR_INTERVAL = 'not-a-number';
       try {
-        throws(() => new chokidar.FSWatcher(), /pollingInterval must be/);
+        throws(() => new chokidar.FSWatcher({ backend: 'polling' }), /pollingInterval must be/);
       } finally {
         if (previous === undefined) delete process.env.CHOKIDAR_INTERVAL;
         else process.env.CHOKIDAR_INTERVAL = previous;
@@ -410,9 +439,494 @@ export function registerV6Tests(context: TestHarness): void {
       equal(internals(watcher).isIgnored(sp.join(root, '..legal-child')), true);
       equal(internals(watcher).isIgnored(sp.resolve(root, '..', 'outside')), false);
     });
+
+    it('should match canonical symlink targets and descendants for string path ignores', async () => {
+      const secretDir = dpath('secret');
+      const nestedDir = sp.join(secretDir, 'nested');
+      const secretFile = sp.join(secretDir, 'key.txt');
+      const publicDir = dpath('public');
+      const dirLink = sp.join(publicDir, 'dir-link');
+      const nestedLink = sp.join(publicDir, 'nested-link');
+      const fileLink = sp.join(publicDir, 'file-link');
+      await mkdir(nestedDir, { recursive: true });
+      await mkdir(publicDir, { recursive: true });
+      await write(secretFile, 'secret');
+      await symlink(secretDir, dirLink, isWindows ? 'junction' : 'dir');
+      await symlink(nestedDir, nestedLink, isWindows ? 'junction' : 'dir');
+      if (!isWindows) await symlink(secretFile, fileLink);
+
+      const trailingSlashWatcher = new chokidar.FSWatcher({
+        ignored: `${secretDir}${sp.sep}`,
+      });
+      const unfollowedWatcher = new chokidar.FSWatcher({
+        ignored: secretDir,
+        followSymlinks: false,
+      });
+      WATCHERS.push(trailingSlashWatcher, unfollowedWatcher);
+
+      const linkStats = await lstat(dirLink);
+      equal(internals(trailingSlashWatcher).isIgnored(secretDir), true);
+      equal(internals(trailingSlashWatcher).isIgnored(secretFile), true);
+      equal(internals(trailingSlashWatcher).isIgnored(dirLink), true);
+      equal(internals(trailingSlashWatcher).isIgnored(dirLink, linkStats), true);
+      equal(internals(trailingSlashWatcher).isIgnored(sp.join(dirLink, 'key.txt')), true);
+      equal(internals(trailingSlashWatcher).isIgnored(nestedLink), true);
+      if (!isWindows) {
+        equal(internals(trailingSlashWatcher).isIgnored(fileLink, await lstat(fileLink)), true);
+        equal(internals(unfollowedWatcher).isIgnored(dirLink, linkStats), false);
+      }
+      equal(internals(trailingSlashWatcher).isIgnored(dpath('secret-sibling')), false);
+    });
+
+    it('should not bypass ignored paths via stale missing-directory cache when a symlink is created', async () => {
+      const secretDir = dpath('missing-cache-secret');
+      const secretFile = sp.join(secretDir, 'key.txt');
+      const publicDir = dpath('missing-cache-public');
+      const dirLink = sp.join(publicDir, 'link');
+      const linkedFile = sp.join(dirLink, 'key.txt');
+      await mkdir(secretDir, { recursive: true });
+      await mkdir(publicDir, { recursive: true });
+      await write(secretFile, 'secret');
+
+      // Direct isIgnored check: query while link does not exist, then create symlink and pass file stats.
+      const fileIgnoreWatcher = new chokidar.FSWatcher({ ignored: secretFile });
+      WATCHERS.push(fileIgnoreWatcher);
+      equal(internals(fileIgnoreWatcher).isIgnored(linkedFile), false);
+      await symlink(secretDir, dirLink, isWindows ? 'junction' : 'dir');
+      equal(internals(fileIgnoreWatcher).isIgnored(linkedFile, await lstat(linkedFile)), true);
+
+      // Live watcher: watch a missing path whose ancestor becomes a symlink to an ignored directory.
+      const liveLink = sp.join(publicDir, 'live-link');
+      const liveTarget = sp.join(liveLink, 'key.txt');
+      const liveWatcher = cwatch(liveTarget, { ignored: secretDir, ignoreInitial: true });
+      const events: Array<[EventName, string]> = [];
+      liveWatcher.on(EV.ALL, (event, path) => events.push([event, path]));
+      await waitForWatcher(liveWatcher);
+
+      await symlink(secretDir, liveLink, isWindows ? 'junction' : 'dir');
+      await delay(250);
+      equal(
+        events.some(([event]) => event === EV.ADD || event === EV.ADD_DIR),
+        false
+      );
+      equal(internals(liveWatcher).watched.has(logicalPathKey(liveLink)), false);
+    });
+
+    it('should refresh ignored paths on both sides of a symlink change', async () => {
+      const safe = dpath('safe');
+      const secret = dpath('secret');
+      const link = dpath('link');
+      const file = sp.join(link, 'file');
+      const type = isWindows ? 'junction' : 'dir';
+      await mkdir(safe, { recursive: true });
+      await mkdir(secret);
+      await write(sp.join(safe, 'file'), 'safe');
+      await write(sp.join(secret, 'file'), 'private');
+      await symlink(safe, link, type);
+      const watcher = new chokidar.FSWatcher({ ignored: secret });
+      const alias = new chokidar.FSWatcher({ ignored: { path: file } });
+      WATCHERS.push(watcher, alias);
+      const byTarget = internals(watcher);
+      const byAlias = internals(alias);
+      equal(byTarget.isIgnored(file, await lstat(file)), false);
+      equal(byAlias.isIgnored(sp.join(safe, 'file')), true);
+
+      await rmr(link);
+      await symlink(secret, link, type);
+      equal(byTarget.isIgnored(file, await lstat(file)), true);
+      equal(byAlias.isIgnored(sp.join(secret, 'file')), true);
+      equal(byAlias.isIgnored(sp.join(safe, 'file')), false);
+      await unlink(file);
+      equal(byTarget.isIgnored(file), true);
+    });
+
+    it('should invalidate cached directory realpaths when a chained symlink is retargeted', async () => {
+      const safeDir = dpath('chain-safe');
+      const secretDir = dpath('chain-secret');
+      const externalDir = dpath('chain-external');
+      const publicDir = dpath('chain-public');
+      const safeFile = sp.join(safeDir, 'key.txt');
+      const secretFile = sp.join(secretDir, 'key.txt');
+      const externalPtr = sp.join(externalDir, 'ptr');
+      const publicLink = sp.join(publicDir, 'link');
+      const linkedFile = sp.join(publicLink, 'key.txt');
+      await mkdir(safeDir, { recursive: true });
+      await mkdir(secretDir, { recursive: true });
+      await mkdir(externalDir, { recursive: true });
+      await mkdir(publicDir, { recursive: true });
+      await write(safeFile, 'safe');
+      await write(secretFile, 'secret-payload');
+      await symlink(safeDir, externalPtr, isWindows ? 'junction' : 'dir');
+      await symlink(externalPtr, publicLink, isWindows ? 'junction' : 'dir');
+
+      const watcher = cwatch(publicDir, {
+        usePolling: true,
+        pollingInterval: 20,
+        ignored: secretFile,
+      });
+      const events: Array<[EventName, string]> = [];
+      const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+      watcher.on(EV.ALL, (event, path) => {
+        events.push([event, path]);
+        allSpy(event, path);
+      });
+      await waitForWatcher(watcher);
+      ok(events.some(([event, path]) => event === EV.ADD && path === linkedFile));
+
+      events.length = 0;
+      await rmr(externalPtr);
+      await symlink(secretDir, externalPtr, isWindows ? 'junction' : 'dir');
+      if (isWindows) await delay(50);
+      await write(sp.join(secretDir, 'other.txt'), 'trigger-dir-mtime');
+      await waitFor([[allSpy, 1, [EV.ADD, sp.join(publicLink, 'other.txt')]]]);
+      await delay(100);
+
+      // Rescan must re-resolve publicLink -> externalPtr -> secretDir and drop the now-ignored file.
+      equal(internals(watcher).isIgnored(linkedFile, await lstat(linkedFile)), true);
+      equal(
+        events.some(([event, path]) => event === EV.CHANGE && path === linkedFile),
+        false
+      );
+      ok(
+        events.some(
+          ([event, path]) => event === EV.ADD && path === sp.join(publicLink, 'other.txt')
+        )
+      );
+    });
+
+    if (!isWindows) {
+      it('should preserve literal backslashes in POSIX entry names and ignore checks', async () => {
+        const name = '.\\sibling';
+        const root = dpath('root');
+        await mkdir(sp.join(root, name), { recursive: true });
+        await mkdir(sp.join(root, 'sibling'));
+        await write(sp.join(root, name, 'allowed'), 'allowed');
+        await write(sp.join(root, 'sibling', 'private'), 'private');
+        const cwd = process.cwd();
+        process.chdir(root);
+        try {
+          const watcher = cwatch('./', { ignored: 'sibling', backend: 'native' });
+          const added = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, added);
+          await waitForWatcher(watcher);
+          deepEqual(
+            added.calls.map(([path]) => path),
+            [sp.join(name, 'allowed')]
+          );
+          await watcher.close();
+        } finally {
+          process.chdir(cwd);
+        }
+      });
+
+      it('should keep unfollowed link observations separate from target polling', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const target = dpath('target');
+        const link = dpath('link');
+        await write(target, 'initial');
+        await symlink(target, link);
+        const options = { backend: 'polling', pollingInterval: 15, ignoreInitial: true } as const;
+        const followed = cwatch(link, options);
+        const unfollowed = cwatch(link, { ...options, followSymlinks: false });
+        const changed = createSpy<EmitArgs, void>();
+        const linkChanged = createSpy<EmitArgs, void>();
+        followed.on(EV.CHANGE, changed);
+        unfollowed.on(EV.CHANGE, linkChanged);
+        await Promise.all([waitForWatcher(followed), waitForWatcher(unfollowed)]);
+        await write(target, 'target changed');
+        await waitFor([changed]);
+        await delay(100);
+        equal(linkChanged.callCount, 0);
+      });
+
+      it('should recheck ignored targets after waiting for a write', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const file = dpath('pending');
+        const secret = dpath('secret');
+        await write(file, 'initial');
+        await write(secret, 'private');
+        const scheduler = new VirtualScheduler();
+        const watcher = new chokidar.FSWatcher(
+          {
+            ignored: secret,
+            cwd: context.currentDir,
+            awaitWriteFinish: { pollInterval: 10, stabilityThreshold: 10 },
+          },
+          scheduler
+        );
+        WATCHERS.push(watcher);
+        const state = internals(watcher);
+        state.readyEmitted = true;
+        const added = createSpy<EmitArgs, void>();
+        watcher.on(EV.ADD, added);
+        await state.emitEvent(EV.ADD, file, await lstat(file));
+        await unlink(file);
+        await symlink(secret, file);
+        scheduler.advanceBy(10);
+        await state.drainTasks();
+        equal(state.pendingWrites.size, 0);
+        equal(added.callCount, 0);
+      });
+
+      it('should stop polling a followed file symlink once retargeted to an ignored file', async () => {
+        const safeDir = dpath('poll-link-safe');
+        const secretDir = dpath('poll-link-secret');
+        const safeFile = sp.join(safeDir, 'ok.txt');
+        const secretFile = sp.join(secretDir, 'key.txt');
+        const fileLink = dpath('poll-file-link');
+        await mkdir(safeDir, { recursive: true });
+        await mkdir(secretDir, { recursive: true });
+        await write(safeFile, 'ok');
+        await write(secretFile, 'secret-initial');
+        await symlink(safeFile, fileLink);
+
+        const watcher = cwatch(fileLink, {
+          usePolling: true,
+          pollingInterval: 20,
+          ignored: secretDir,
+          ignoreInitial: true,
+        });
+        const changed = createSpy<EmitArgs, void>();
+        const raw = createSpy<FSWatcherEventMap['raw'], void>();
+        watcher.on(EV.CHANGE, changed).on(EV.RAW, raw);
+        await waitForWatcher(watcher);
+
+        // Retarget the symlink to an ignored file and modify the ignored file.
+        const tempLink = dpath('poll-file-link-tmp');
+        await symlink(secretFile, tempLink);
+        await rename(tempLink, fileLink);
+        await delay(150);
+        await write(secretFile, 'secret-updated-longer');
+        await delay(250);
+
+        equal(changed.called, false);
+        equal(raw.called, false);
+        equal(internals(watcher).closers.has(logicalPathKey(fileLink)), false);
+
+        // Also ensure handleFile does not emit add for a followed symlink when passed target stat().
+        const addWatcher = new chokidar.FSWatcher({ ignored: secretDir });
+        WATCHERS.push(addWatcher);
+        const added = createSpy<EmitArgs, void>();
+        addWatcher.on(EV.ADD, added);
+        internals(addWatcher).symlinkPaths.set(logicalPathKey(fileLink), secretFile);
+        internals(addWatcher).handler.handleFile(fileLink, await lstat(secretFile), false, false);
+        await internals(addWatcher).drainTasks();
+        equal(added.called, false);
+      });
+    }
   });
 
   describe('platform regressions', () => {
+    for (const usePolling of [false, true]) {
+      for (const direct of [false, true]) {
+        it(`should follow a file that becomes a directory (polling: ${usePolling}, direct: ${direct})`, async () => {
+          const root = sp.join(context.currentDir, 'file-to-directory');
+          const item = sp.join(root, 'item');
+          const child = sp.join(item, 'child.txt');
+          await mkdir(root, { recursive: true });
+          await write(item, 'file');
+          const watcher = cwatch(direct ? item : root, {
+            usePolling,
+            pollingInterval: 10,
+            atomic: true,
+            ignoreInitial: true,
+          });
+          await waitForWatcher(watcher);
+          const events: string[] = [];
+          watcher.on(EV.ALL, (event, path) => events.push(`${event}:${sp.relative(root, path)}`));
+          const added = createSpy<EmitArgs, void>();
+          const changed = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, added).on(EV.CHANGE, changed);
+          await delay(100);
+
+          unlinkSync(item);
+          mkdirSync(item);
+          writeFileSync(child, 'one');
+          await waitFor([added]);
+          await delay(200);
+          ok(calledWith(added, [child]));
+          ok(events.includes('unlink:item'));
+          ok(events.indexOf('unlink:item') < events.indexOf('addDir:item'));
+          if (direct) {
+            equal(internals(watcher).closers.get(logicalPathKey(item))?.length, 1);
+          }
+
+          changed.reset();
+          await write(child, 'one and two');
+          await waitFor([changed]);
+          ok(calledWith(changed, [child]));
+        });
+      }
+    }
+
+    it('should reject nested native callbacks through unfollowed directory links', async () => {
+      const root = dpath('watched');
+      const target = dpath('outside');
+      await mkdir(root, { recursive: true });
+      await mkdir(target);
+      await write(sp.join(target, 'private'), 'private');
+      await symlink(target, sp.join(root, 'link'), isWindows ? 'junction' : 'dir');
+      const watcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        followSymlinks: false,
+      });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      helper.recursiveRoot = root;
+      const added = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, added);
+      await state.handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: sp.resolve(root) as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.join('link', 'private'),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      equal(added.callCount, 0);
+      equal(state.watched.has(logicalPathKey(sp.join(root, 'link'))), false);
+    });
+
+    it('should replace a tracked file when a nested descendant arrives first', async () => {
+      const root = sp.join(context.currentDir, 'file-to-nested-dir');
+      const item = sp.join(root, 'a');
+      const nested = sp.join(item, 'b', 'c.txt');
+      await mkdir(root, { recursive: true });
+      await write(item, 'file');
+      const watcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        ignoreInitial: true,
+        atomic: false,
+      });
+      WATCHERS.push(watcher);
+      internals(watcher).directoryEntry(root).add('a');
+      const events: string[] = [];
+      watcher.on(EV.ALL, (event, path) => events.push(`${event}:${sp.relative(root, path)}`));
+
+      unlinkSync(item);
+      await mkdir(sp.dirname(nested), { recursive: true });
+      await write(nested, 'deep');
+      const helper = internals(watcher).createHelper(root);
+      helper.recursiveRoot = root;
+      await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: sp.resolve(root) as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.join('a', 'b', 'c.txt'),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      await internals(watcher).drainTasks();
+
+      deepEqual(events, [
+        'unlink:a',
+        'addDir:a',
+        `addDir:${sp.join('a', 'b')}`,
+        `add:${sp.join('a', 'b', 'c.txt')}`,
+      ]);
+    });
+
+    if (!isWindows) {
+      it('should preserve depth and symlink ancestry when a polled symlink target becomes a directory', async () => {
+        const root = sp.join(context.currentDir, 'symlink-replaced-bounds');
+        const sub = sp.join(root, 'sub');
+        const ext = sp.join(context.currentDir, 'symlink-replaced-ext');
+        const extTarget = sp.join(ext, 'target');
+        const link = sp.join(sub, 'link');
+        await mkdir(sub, { recursive: true });
+        await mkdir(ext, { recursive: true });
+        await write(extTarget, 'file');
+        await symlink(extTarget, link);
+
+        // Depth limit check: depth: 1 allows watching root (0) and sub (1) and seeing link (2),
+        // so when link becomes a directory at depth 2, its children must not be descended into.
+        const depthWatcher = cwatch(root, {
+          usePolling: true,
+          pollingInterval: 20,
+          depth: 1,
+          ignoreInitial: true,
+        });
+        const depthEvents: Array<[EventName, string]> = [];
+        depthWatcher.on(EV.ALL, (event, path) => depthEvents.push([event, path]));
+        await waitForWatcher(depthWatcher);
+
+        unlinkSync(extTarget);
+        mkdirSync(extTarget);
+        writeFileSync(sp.join(extTarget, 'too-deep.txt'), 'deep');
+        await delay(300);
+
+        ok(depthEvents.some(([event, path]) => event === EV.ADD_DIR && path === link));
+        equal(
+          depthEvents.some(
+            ([event, path]) => event === EV.ADD && path === sp.join(link, 'too-deep.txt')
+          ),
+          false
+        );
+
+        // Ancestor cycle check: replacing the external file target with a symlink to root
+        // must not re-traverse root's contents beneath link.
+        const cycleRoot = sp.join(context.currentDir, 'symlink-replaced-cycle');
+        const cycleExt = sp.join(context.currentDir, 'symlink-replaced-cycle-ext');
+        const cycleTarget = sp.join(cycleExt, 'target');
+        const cycleLink = sp.join(cycleRoot, 'link');
+        const siblingFile = sp.join(cycleRoot, 'sibling.txt');
+        await mkdir(cycleRoot, { recursive: true });
+        await mkdir(cycleExt, { recursive: true });
+        await write(siblingFile, 'sibling');
+        await write(cycleTarget, 'file');
+        await symlink(cycleTarget, cycleLink);
+
+        const cycleWatcher = cwatch(cycleRoot, {
+          usePolling: true,
+          pollingInterval: 20,
+          ignoreInitial: true,
+        });
+        const cycleEvents: Array<[EventName, string]> = [];
+        cycleWatcher.on(EV.ALL, (event, path) => cycleEvents.push([event, path]));
+        await waitForWatcher(cycleWatcher);
+
+        unlinkSync(cycleTarget);
+        await symlink(cycleRoot, cycleTarget);
+        await delay(300);
+
+        ok(cycleEvents.some(([event, path]) => event === EV.ADD_DIR && path === cycleLink));
+        equal(
+          cycleEvents.some(
+            ([event, path]) => event === EV.ADD && path === sp.join(cycleLink, 'sibling.txt')
+          ),
+          false
+        );
+      });
+
+      it('should not loop when an unfollowed link to a directory replaces a polled file', async () => {
+        const root = sp.join(context.currentDir, 'file-to-link');
+        const target = sp.join(context.currentDir, 'file-to-link-target');
+        const item = sp.join(root, 'item');
+        await mkdir(root, { recursive: true });
+        await mkdir(target, { recursive: true });
+        await write(item, 'file');
+        const watcher = cwatch(item, {
+          usePolling: true,
+          pollingInterval: 10,
+          followSymlinks: false,
+          ignoreInitial: true,
+        });
+        await waitForWatcher(watcher);
+        const events: string[] = [];
+        watcher.on(EV.ALL, (event) => events.push(event));
+
+        unlinkSync(item);
+        await symlink(target, item);
+        await delay(500);
+        ok(events.length > 0);
+        ok(events.every((event) => event === EV.CHANGE));
+        const settled = events.length;
+        await delay(500);
+        equal(events.length, settled);
+      });
+    }
+
     it('should allow renaming a watched directory containing a subdirectory (#1380)', async () => {
       const source = dpath('nested-rename');
       const child = sp.join(source, 'subfolder', 'file.txt');
@@ -435,6 +949,85 @@ export function registerV6Tests(context: TestHarness): void {
 
       await rename(source, destination);
       equal((await lstat(renamedChild)).isFile(), true);
+    });
+
+    for (const usePolling of [false, true]) {
+      it(`should report removed directories relative to a relative watch path (polling: ${usePolling})`, async () => {
+        const root = sp.join(context.currentDir, 'relative-removal');
+        const replaced = sp.join(root, 'replaced');
+        await mkdir(replaced, { recursive: true });
+        await write(sp.join(replaced, 'child.txt'), 'a');
+
+        const watchPath = sp.relative(process.cwd(), root);
+        const expectedReplaced = sp.join(watchPath, 'replaced');
+        const watcher = cwatch(watchPath, { usePolling, pollingInterval: 30, ignoreInitial: true });
+        const paths: string[] = [];
+        const unlinkDirSpy = createSpy<EmitArgs, void>();
+        watcher.on(EV.ALL, (_event, path) => paths.push(path)).on(EV.UNLINK_DIR, unlinkDirSpy);
+        await waitForWatcher(watcher);
+
+        rmSync(replaced, { recursive: true });
+        writeFileSync(replaced, 'b');
+        await waitFor([[unlinkDirSpy, 1, [expectedReplaced]]]);
+        await delay(100);
+
+        ok(paths.includes(expectedReplaced));
+        deepEqual(
+          paths.filter((path) => sp.isAbsolute(path)),
+          []
+        );
+      });
+    }
+
+    it('should hand listeners number Stats for scanned entries (#1498)', async () => {
+      const root = dpath('number-stats');
+      await mkdir(sp.join(root, 'subdir'), { recursive: true });
+      await write(sp.join(root, 'file.txt'), 'scanned');
+      await write(sp.join(root, 'subdir', 'nested.txt'), 'scanned');
+
+      for (const backend of ['native', 'polling'] as const) {
+        const watcher = cwatch(root, { alwaysStat: true, backend });
+        const spy = createSpy<FSWatcherEventMap['all'], void>();
+        watcher.on(EV.ALL, spy);
+        await waitForWatcher(watcher);
+        await watcher.close();
+
+        const scanned = spy.calls.filter(([event]) => event === EV.ADD || event === EV.ADD_DIR);
+        equal(scanned.length, 4, backend);
+        for (const [event, path, stats] of scanned) {
+          ok(stats instanceof Stats, `${backend} ${event} ${path}`);
+          equal(typeof stats.ino, 'number', `${backend} ${event} ${path}`);
+          equal(typeof stats.size, 'number', `${backend} ${event} ${path}`);
+        }
+      }
+    });
+
+    it('should convert BigIntStats to number Stats with lazy Date getters (#1498)', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const filePath = dpath('bigint-stats.txt');
+      await write(filePath, 'bigint');
+      const expected = await lstat(filePath);
+      const bigStats = await lstat(filePath, { bigint: true });
+      const watcher = new chokidar.FSWatcher({ atomic: false });
+      WATCHERS.push(watcher);
+      const spy = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, spy);
+
+      await internals(watcher).emitEvent(EV.ADD, filePath, bigStats as unknown as Stats);
+
+      equal(spy.callCount, 1);
+      const stats = spy.calls[0][1]!;
+      ok(stats instanceof Stats);
+      ok(stats.isFile());
+      deepEqual(Object.keys(stats), Object.keys(expected));
+      equal(JSON.stringify(stats), JSON.stringify(expected));
+      equal(stats.ino, expected.ino);
+      equal(stats.size, expected.size);
+      equal(stats.mode, expected.mode);
+      for (const field of ['atime', 'mtime', 'ctime', 'birthtime'] as const) {
+        equal(stats[`${field}Ms`], expected[`${field}Ms`], field);
+        equal(stats[field].getTime(), expected[field].getTime(), field);
+      }
     });
 
     it('should retain exact target fallbacks for explicitly watched macOS files', async () => {
@@ -529,6 +1122,30 @@ export function registerV6Tests(context: TestHarness): void {
       equal(distinctSpy.callCount, 2);
     });
 
+    if (!isWindows) {
+      it('should replay a rapid permission-only change', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const filePath = dpath('chmod-change.txt');
+        await write(filePath, 'same-size');
+        await chmod(filePath, 0o644);
+        const firstStats = await lstat(filePath);
+        const scheduler = new VirtualScheduler();
+        const watcher = new chokidar.FSWatcher({ atomic: false }, scheduler);
+        WATCHERS.push(watcher);
+        const spy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, spy);
+
+        await internals(watcher).emitEvent(EV.CHANGE, filePath, firstStats);
+        await chmod(filePath, 0o600);
+        const secondStats = await lstat(filePath);
+        equal(secondStats.size, firstStats.size);
+        equal(secondStats.mtimeMs, firstStats.mtimeMs);
+        await internals(watcher).emitEvent(EV.CHANGE, filePath, secondStats);
+        scheduler.advanceBy(50);
+        equal(spy.callCount, 2);
+      });
+    }
+
     it('should make close terminal and suppress a late ready event', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const watcher = cwatch(context.currentDir);
@@ -560,6 +1177,27 @@ export function registerV6Tests(context: TestHarness): void {
       equal(calledWith(spy, [EV.UNLINK, 'second.txt']), false);
       scheduler.advanceBy(70);
       ok(calledWith(spy, [EV.UNLINK, 'second.txt']));
+      equal(scheduler.activeCount, 0);
+    });
+
+    it('should publish a pending atomic unlink before the addDir that replaces it', async () => {
+      const scheduler = new VirtualScheduler();
+      const watcher = new chokidar.FSWatcher({ atomic: 100 }, scheduler);
+      WATCHERS.push(watcher);
+      const spy = createSpy<FSWatcherEventMap['all'], void>();
+      watcher.on(EV.ALL, spy);
+
+      await internals(watcher).emitEvent(EV.UNLINK, 'entry');
+      await internals(watcher).emitEvent(EV.ADD_DIR, 'entry');
+      scheduler.advanceBy(200);
+
+      deepEqual(
+        spy.calls.map(([event, path]) => [event, path]),
+        [
+          [EV.UNLINK, 'entry'],
+          [EV.ADD_DIR, 'entry'],
+        ]
+      );
       equal(scheduler.activeCount, 0);
     });
 
@@ -595,8 +1233,14 @@ export function registerV6Tests(context: TestHarness): void {
 
     it('should cancel pending policy timers on close', async () => {
       await mkdir(context.currentDir, { recursive: true });
-      const filePath = dpath('pending.txt');
-      await write(filePath, 'pending');
+      const unlinkPath = dpath('pending-unlink.txt');
+      const writePath = dpath('pending-write.txt');
+      const changePath = dpath('pending-change.txt');
+      await Promise.all([
+        write(unlinkPath, 'pending'),
+        write(writePath, 'pending'),
+        write(changePath, 'pending'),
+      ]);
       const scheduler = new VirtualScheduler();
       const watcher = new chokidar.FSWatcher(
         {
@@ -607,25 +1251,33 @@ export function registerV6Tests(context: TestHarness): void {
       );
       WATCHERS.push(watcher);
 
-      await internals(watcher).emitEvent(EV.UNLINK, filePath);
-      internals(watcher).awaitWriteFinish(filePath, 1000, EV.ADD, () => {});
-      internals(watcher).throttle(EV.CHANGE, filePath, 1000);
+      await internals(watcher).emitEvent(EV.UNLINK, unlinkPath);
+      internals(watcher).awaitWriteFinish(writePath, 1000, EV.ADD, () => {});
+      await internals(watcher).emitEvent(EV.CHANGE, changePath);
       equal(internals(watcher).pendingUnlinks.size, 1);
       equal(internals(watcher).pendingWrites.size, 1);
-      ok(internals(watcher).throttled.size > 0);
+      equal(internals(watcher).pendingChangeEmissions.size, 1);
+      equal(internals(watcher).eventStates.size, 3);
       equal(scheduler.activeCount, 3);
 
       await watcher.close();
       equal(internals(watcher).pendingUnlinks.size, 0);
       equal(internals(watcher).pendingWrites.size, 0);
-      equal(internals(watcher).throttled.size, 0);
+      equal(internals(watcher).pendingChangeEmissions.size, 0);
+      equal(internals(watcher).eventStates.size, 0);
       equal(scheduler.activeCount, 0);
     });
 
     it('should cancel canonical policy timers on unwatch', async () => {
       await mkdir(context.currentDir, { recursive: true });
-      const filePath = dpath('unwatch-policy.txt');
-      await write(filePath, 'pending');
+      const unlinkPath = dpath('unwatch-unlink.txt');
+      const writePath = dpath('unwatch-write.txt');
+      const changePath = dpath('unwatch-change.txt');
+      await Promise.all([
+        write(unlinkPath, 'pending'),
+        write(writePath, 'pending'),
+        write(changePath, 'pending'),
+      ]);
       const scheduler = new VirtualScheduler();
       const watcher = new chokidar.FSWatcher(
         {
@@ -637,23 +1289,17 @@ export function registerV6Tests(context: TestHarness): void {
       );
       WATCHERS.push(watcher);
 
-      await internals(watcher).emitEvent(EV.UNLINK, filePath);
-      internals(watcher).awaitWriteFinish(filePath, 1000, EV.ADD, () => {});
-      internals(watcher).throttle(EV.ADD, filePath, 1000);
-      internals(watcher).throttle(EV.CHANGE, filePath, 1000);
-      internals(watcher).throttle('watch', filePath, 1000);
-      internals(watcher).throttle('remove', filePath, 1000);
-      internals(watcher).throttle(
-        'readdir',
-        `${internals(watcher).logicalKey(sp.dirname(filePath))}\0${sp.basename(filePath)}`,
-        1000
-      );
-      equal(scheduler.activeCount, 7);
+      await internals(watcher).emitEvent(EV.UNLINK, unlinkPath);
+      internals(watcher).awaitWriteFinish(writePath, 1000, EV.ADD, () => {});
+      await internals(watcher).emitEvent(EV.CHANGE, changePath);
+      equal(scheduler.activeCount, 3);
 
-      watcher.unwatch(sp.basename(filePath));
+      watcher.unwatch([sp.basename(unlinkPath), sp.basename(writePath), sp.basename(changePath)]);
 
       equal(internals(watcher).pendingUnlinks.size, 0);
       equal(internals(watcher).pendingWrites.size, 0);
+      equal(internals(watcher).pendingChangeEmissions.size, 0);
+      equal(internals(watcher).eventStates.size, 0);
       equal(scheduler.activeCount, 0);
     });
 
@@ -1192,6 +1838,27 @@ export function registerV6Tests(context: TestHarness): void {
       equal(scheduler.activeCount, 0);
     });
 
+    if (!isWindows) {
+      it('should detect a polling permission-only change', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const filePath = dpath('polling-chmod.txt');
+        await write(filePath, 'same-size');
+        await chmod(filePath, 0o644);
+        const watcher = cwatch(filePath, {
+          usePolling: true,
+          pollingInterval: 10,
+          ignoreInitial: true,
+        });
+        await waitForWatcher(watcher);
+        const spy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, spy);
+
+        await chmod(filePath, 0o600);
+        await waitFor([spy]);
+        ok(calledWith(spy, [filePath]));
+      });
+    }
+
     it('should preserve an external fs.watchFile listener', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const filePath = dpath('external.txt');
@@ -1267,6 +1934,76 @@ export function registerV6Tests(context: TestHarness): void {
       await waitFor([spy]);
       ok(calledWith(spy, [filePath]));
     });
+
+    for (const transition of ['size', 'inode', 'access-only'] as const) {
+      if (transition === 'inode' && isWindows) continue;
+      it(`should preserve polling ${transition} semantics with unchanged mtime and later atime`, async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const filePath = dpath(`preserved-${transition}.txt`);
+        const replacementPath = dpath('replacement.txt');
+        const timestamp = new Date('2020-01-01T00:00:00Z');
+        const accessed = new Date('2021-01-01T00:00:00Z');
+        await write(filePath, 'original');
+        await write(replacementPath, 'replaced');
+        await utimes(filePath, accessed, timestamp);
+        await utimes(replacementPath, accessed, timestamp);
+        const watcher = cwatch(filePath, {
+          backend: 'polling',
+          pollingInterval: 10,
+          ignoreInitial: true,
+        });
+        await waitForWatcher(watcher);
+        const spy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, spy);
+
+        if (transition === 'size') {
+          // Publish the write and restored timestamp in one turn between polls.
+          const { writeFileSync, utimesSync } = await import('node:fs');
+          writeFileSync(filePath, 'a different length');
+          utimesSync(filePath, accessed, timestamp);
+        } else if (transition === 'inode') {
+          await rename(replacementPath, filePath);
+        } else {
+          await utimes(filePath, new Date('2022-01-01T00:00:00Z'), timestamp);
+        }
+        for (let attempt = 0; attempt < 20; attempt++) {
+          await delay(25);
+          if (transition !== 'access-only' && spy.called) break;
+        }
+        equal(spy.callCount, transition === 'access-only' ? 0 : 1);
+        if (transition !== 'access-only') ok(calledWith(spy, [filePath]));
+      });
+    }
+
+    if (!isWindows) {
+      it('should report a polling symlink retarget with unchanged mtime and later atime (#1508)', async () => {
+        await mkdir(context.currentDir, { recursive: true });
+        const target = dpath('target.txt');
+        const replacement = dpath('replacement.txt');
+        const link = dpath('link.txt');
+        const temporaryLink = dpath('temporary-link.txt');
+        const timestamp = new Date('2020-01-01T00:00:00Z');
+        const accessed = new Date('2021-01-01T00:00:00Z');
+        await write(target, 'original');
+        await write(replacement, 'replaced');
+        await utimes(target, accessed, timestamp);
+        await utimes(replacement, accessed, timestamp);
+        await symlink(target, link);
+        const watcher = cwatch(link, {
+          backend: 'polling',
+          pollingInterval: 10,
+          ignoreInitial: true,
+        });
+        await waitForWatcher(watcher);
+        const spy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, spy);
+        await symlink(replacement, temporaryLink);
+        await rename(temporaryLink, link);
+        for (let attempt = 0; attempt < 20 && !spy.called; attempt++) await delay(25);
+        equal(spy.callCount, 1);
+        ok(calledWith(spy, [link]));
+      });
+    }
 
     it('should detect a backwards mtime change', async () => {
       await mkdir(context.currentDir, { recursive: true });
@@ -1520,6 +2257,74 @@ export function registerV6Tests(context: TestHarness): void {
         await waitFor([[spy, 1, [sp.join('foo', 'foo')]]]);
         ok(calledWith(spy, [sp.join('foo', 'foo')]));
         await watcher.close();
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+
+    it('should watch current directory spellings with trailing slashes', async () => {
+      await mkdir(dpath('sub'), { recursive: true });
+      await write(dpath('existing.txt'), 'initial');
+      const originalCwd = process.cwd();
+      const cases: Array<[string, chokidar.ChokidarOptions, string]> = [
+        ['./', { backend: 'polling', pollingInterval: 10 }, ''],
+        ['.\\', {}, ''],
+        ['../', { cwd: 'sub' }, '..'],
+      ];
+      if (!isIBMi) cases.unshift(['./', { backend: 'native' }, '']);
+      if (!isIBMi && canUseRecursiveWatch) {
+        cases.unshift(['./', { backend: 'native-recursive' }, '']);
+      }
+      process.chdir(context.currentDir);
+      try {
+        for (const [index, [target, opts, prefix]] of cases.entries()) {
+          const watcher = cwatch(target, { ...opts, ignoreInitial: true, atomic: false });
+          const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+          watcher.on(EV.ALL, allSpy);
+          try {
+            await waitForWatcher(watcher);
+            const expectedExisting = prefix ? sp.join(prefix, 'existing.txt') : 'existing.txt';
+            equal(getCallsWith(allSpy, [EV.ADD, expectedExisting]).length, 0);
+            if (opts.backend === 'native-recursive') {
+              equal(internals(watcher).recursiveRoots.size, 1);
+            }
+            const created = `created-${index}.txt`;
+            const expectedCreated = prefix ? sp.join(prefix, created) : created;
+            await write(created, 'added');
+            await waitFor([[allSpy, 1, [EV.ADD, expectedCreated]]]);
+            await write(created, 'updated-content');
+            await waitFor([[allSpy, 1, [EV.CHANGE, expectedCreated]]]);
+            await unlink(created);
+            await waitFor([[allSpy, 1, [EV.UNLINK, expectedCreated]]]);
+          } finally {
+            await watcher.close();
+          }
+        }
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+
+    it('should emit root addDir and honor dotfile ignores when watching ./', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      await write(dpath('visible.txt'), 'visible');
+      await write(dpath('.hidden'), 'hidden');
+      const originalCwd = process.cwd();
+      process.chdir(context.currentDir);
+      try {
+        const watcher = cwatch('./', { ignored: /(^|[/\\])\../, atomic: false });
+        const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+        watcher.on(EV.ALL, allSpy);
+        try {
+          await waitForWatcher(watcher);
+          equal(getCallsWith(allSpy, [EV.ADD_DIR, '.']).length, 1);
+          equal(getCallsWith(allSpy, [EV.ADD, 'visible.txt']).length, 1);
+          equal(getCallsWith(allSpy, [EV.ADD, '.hidden']).length, 0);
+          await write('later.txt', 'later');
+          await waitFor([[allSpy, 1, [EV.ADD, 'later.txt']]]);
+        } finally {
+          await watcher.close();
+        }
       } finally {
         process.chdir(originalCwd);
       }
@@ -1857,6 +2662,200 @@ export function registerV6Tests(context: TestHarness): void {
       equal(spy.callCount, 2);
       ok(calledWith(spy, [descendant]));
       ok(calledWith(spy, [removed]));
+    });
+
+    it('should ignore a symlink removed before readlink when followSymlinks is false', async () => {
+      const root = sp.resolve(context.currentDir);
+      const target = dpath('symlink-target.txt');
+      const link = dpath('vanished-link');
+      await mkdir(root, { recursive: true });
+      await write(target, 'target');
+      await symlink(target, link);
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const helper = internals(watcher).createHelper(root);
+      const addSpy = createSpy<EmitArgs, void>();
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ADD, addSpy);
+      watcher.on(EV.ERROR, errorSpy);
+      const originalIsIgnored = watcher.isIgnored.bind(watcher);
+      let intercepted = false;
+      watcher.isIgnored = (path, stats) => {
+        if (!intercepted && path === link && stats?.isSymbolicLink()) {
+          intercepted = true;
+          unlinkSync(link);
+          return false;
+        }
+        return originalIsIgnored(path, stats);
+      };
+
+      await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: root as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.basename(link),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      await internals(watcher).drainTasks();
+
+      equal(intercepted, true);
+      equal(addSpy.callCount, 0);
+      equal(errorSpy.callCount, 0);
+      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), false);
+      equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
+    });
+
+    it('should observe a regular file that replaces a symlink before readlink', async () => {
+      const root = sp.resolve(context.currentDir);
+      const target = dpath('symlink-target-einval.txt');
+      const link = dpath('replaced-link');
+      await mkdir(root, { recursive: true });
+      await write(target, 'target');
+      await symlink(target, link);
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const helper = internals(watcher).createHelper(root);
+      const addSpy = createSpy<EmitArgs, void>();
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ADD, addSpy);
+      watcher.on(EV.ERROR, errorSpy);
+      const originalIsIgnored = watcher.isIgnored.bind(watcher);
+      let intercepted = false;
+      watcher.isIgnored = (path, stats) => {
+        if (!intercepted && path === link && stats?.isSymbolicLink()) {
+          intercepted = true;
+          unlinkSync(link);
+          writeFileSync(link, 'regular');
+          return false;
+        }
+        return originalIsIgnored(path, stats);
+      };
+
+      await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: root as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.basename(link),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      await internals(watcher).drainTasks();
+
+      equal(intercepted, true);
+      equal(errorSpy.callCount, 0);
+      equal(addSpy.callCount, 1);
+      equal(addSpy.calls[0][0], link);
+      ok(addSpy.calls[0][1]?.isFile());
+      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), true);
+      equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
+    });
+
+    for (const direct of [true, false]) {
+      it(`should recheck replacements during initial readlink (direct: ${direct})`, async () => {
+        const root = dpath('initial-readlink');
+        const link = sp.join(root, 'link');
+        await mkdir(root, { recursive: true });
+        await symlink('target', link, 'file');
+        let replaced = false;
+        const watcher = cwatch(direct ? link : root, {
+          backend: 'native',
+          followSymlinks: false,
+          ignored: (_path, stats) => {
+            if (!replaced && stats?.isSymbolicLink()) {
+              replaced = true;
+              unlinkSync(link);
+              writeFileSync(link, 'replacement');
+            }
+            return !!stats?.isFile();
+          },
+        });
+        const added = createSpy<EmitArgs, void>();
+        watcher.on(EV.ADD, added);
+        await waitForWatcher(watcher);
+        equal(replaced, true);
+        equal(added.callCount, 0);
+        equal(internals(watcher).directoryEntry(root).has('link'), false);
+        equal(internals(watcher).symlinkPaths.has(logicalPathKey(link)), false);
+      });
+    }
+
+    it('should discard tracked link metadata when readlink races with replacement', async () => {
+      const root = sp.resolve(context.currentDir);
+      const link = dpath('tracked-link');
+      await mkdir(root, { recursive: true });
+      await symlink('target.txt', link, 'file');
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      const notify = (sequence: number) =>
+        state.handler.reconcileNativeTrigger(root, helper, {
+          kind: 'native',
+          resource: root as BackendResourceKey,
+          rawEvent: 'rename',
+          relativePath: sp.basename(link),
+          sequence,
+          observedAt: Date.now(),
+        });
+      await notify(1);
+      ok(state.symlinkPaths.has(logicalPathKey(link)));
+      const changed = createSpy<EmitArgs, void>();
+      watcher.on(EV.CHANGE, changed);
+      const original = watcher.isIgnored.bind(watcher);
+      watcher.isIgnored = (path, stats) => {
+        if (path === link && stats?.isSymbolicLink()) {
+          unlinkSync(link);
+          writeFileSync(link, 'replacement');
+        }
+        return original(path, stats);
+      };
+      await notify(2);
+      equal(state.symlinkPaths.has(logicalPathKey(link)), false);
+      equal(changed.callCount, 1);
+      ok(changed.calls[0][1]?.isFile());
+    });
+
+    it('should ignore a symlink unwatched before readlink completes when followSymlinks is false', async () => {
+      const root = sp.resolve(context.currentDir);
+      const target = dpath('symlink-target-unwatch.txt');
+      const link = dpath('unwatched-link');
+      await mkdir(root, { recursive: true });
+      await write(target, 'target');
+      await symlink(target, link);
+      const watcher = new chokidar.FSWatcher({ followSymlinks: false, atomic: false });
+      WATCHERS.push(watcher);
+      const helper = internals(watcher).createHelper(root);
+      const addSpy = createSpy<EmitArgs, void>();
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ADD, addSpy);
+      watcher.on(EV.ERROR, errorSpy);
+      const originalIsIgnored = watcher.isIgnored.bind(watcher);
+      let intercepted = false;
+      watcher.isIgnored = (path, stats) => {
+        if (!intercepted && path === link && stats?.isSymbolicLink()) {
+          intercepted = true;
+          watcher.unwatch(link);
+          return false;
+        }
+        return originalIsIgnored(path, stats);
+      };
+
+      await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+        kind: 'native',
+        resource: root as BackendResourceKey,
+        rawEvent: 'rename',
+        relativePath: sp.basename(link),
+        sequence: 1,
+        observedAt: Date.now(),
+      });
+      await internals(watcher).drainTasks();
+
+      equal(intercepted, true);
+      equal(addSpy.callCount, 0);
+      equal(errorSpy.callCount, 0);
+      equal(internals(watcher).directoryEntry(root).has(sp.basename(link)), false);
+      equal(internals(watcher).symlinkPaths.has(internals(watcher).logicalKey(link)), false);
     });
 
     if (!isIBMi) {
@@ -3045,6 +4044,99 @@ export function registerV6Tests(context: TestHarness): void {
       );
     });
 
+    it('should not rescan the parent of a watched symlink for its siblings', async () => {
+      const release = dpath('releases/1');
+      const release2 = dpath('releases/2');
+      mkdirSync(release, { recursive: true });
+      mkdirSync(release2, { recursive: true });
+      await write(sp.join(release, 'app.txt'), 'app');
+      await write(sp.join(release2, 'next.txt'), 'next');
+      const parentDir = dpath('same');
+      mkdirSync(parentDir, { recursive: true });
+      const links = [
+        [sp.join(parentDir, 'current-dir'), release, 'dir'],
+        [sp.join(parentDir, 'current-file'), sp.join(release, 'app.txt'), 'file'],
+      ] as const;
+      for (const [link, target, type] of links) {
+        await symlink(target, link, type);
+        const watcher = cwatch(link, { backend: 'native', ignoreInitial: true, atomic: false });
+        await waitForWatcher(watcher);
+        const state = internals(watcher);
+        const originalRead = state.handler.readDirectory.bind(state.handler);
+        const reads: string[] = [];
+        state.handler.readDirectory = (...args) => {
+          reads.push(sp.resolve(args[0]));
+          return originalRead(...args);
+        };
+        const changeSpy = createSpy<EmitArgs, void>();
+        watcher.on(EV.CHANGE, changeSpy);
+
+        const rawSpy = createSpy<FSWatcherEventMap['raw'], void>();
+        watcher.on(EV.RAW, rawSpy);
+        await write(sp.join(parentDir, `sibling-of-${type}.txt`), 'sibling');
+        // A sibling sharing the parent's basename must not trigger a parent rescan either.
+        await write(sp.join(parentDir, 'same'), `same-name-${type}`);
+        await delay(300);
+        await state.drainTasks();
+        equal(reads.filter((path) => path === sp.resolve(parentDir)).length, 0);
+        equal(
+          rawSpy.calls.some(([, name]) => name?.includes('sibling-of-')),
+          false
+        );
+
+        await write(sp.join(release, 'app.txt'), `changed through ${type}`);
+        await waitFor([[changeSpy, 1]]);
+        if (type === 'dir' && !isWindows) {
+          // Retargeting a directly watched dir symlink must keep a single closer and emit no dir change.
+          const addSpy = createSpy<EmitArgs, void>();
+          const dirChangeSpy = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, addSpy).on(EV.CHANGE, dirChangeSpy);
+          await symlink(release2, `${link}-next`, 'dir');
+          await rename(`${link}-next`, link);
+          await waitFor([[addSpy, 1, [sp.join(link, 'next.txt')]]]);
+          await state.drainTasks();
+          equal(state.closers.get(logicalPathKey(link))?.length, 1);
+          equal(calledWith(dirChangeSpy, [link]), false);
+        }
+        await watcher.close();
+      }
+    });
+
+    it('should not report sibling symlinks while polling for a missing file', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      await write(dpath('target.txt'), 'target');
+      const sibling = dpath('sibling.txt');
+      await symlink('target.txt', sibling, 'file');
+      const missing = dpath('missing.txt');
+      const checked: string[] = [];
+      const watcher = cwatch(missing, {
+        backend: 'polling',
+        pollingInterval: 25,
+        followSymlinks: false,
+        ignored: (path) => {
+          checked.push(path);
+          return false;
+        },
+      });
+      const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+      watcher.on(EV.ALL, allSpy);
+      await waitForWatcher(watcher);
+      // Advance past Windows NTFS's 15.625 ms directory mtime tick before creating the file.
+      await delay(50);
+
+      await write(missing, 'now present');
+      await waitFor([[allSpy, 1, [EV.ADD, missing]]]);
+      await internals(watcher).drainTasks();
+      equal(
+        checked.some((path) => path.endsWith('sibling.txt')),
+        false
+      );
+      deepEqual(
+        allSpy.calls.map(([event, path]) => [event, path]),
+        [[EV.ADD, missing]]
+      );
+    });
+
     it('should watch a parent added after a missing child', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const watcher = cwatch(dpath('not-yet.txt'), {
@@ -3241,6 +4333,184 @@ export function registerV6Tests(context: TestHarness): void {
       }
     });
 
+    it('should keep only the current file snapshots across overflow rescans', async () => {
+      const root = dpath('overflow-rescans');
+      await mkdir(root, { recursive: true });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      const listed = new ListedFileSnapshots();
+      for (let i = 0; i < 5; i++) {
+        if (i) await unlink(sp.join(root, `file-${i - 1}`));
+        const name = `file-${i}`;
+        await write(sp.join(root, name), 'file');
+        await state.handler.readDirectory(root, i === 0, helper, undefined, root, 0, listed);
+        deepEqual([...listed.keys()], [name]);
+      }
+    });
+
+    it('should report a rewrite after an empty overflow rescan and recreation', async () => {
+      const root = dpath('overflow-recreation');
+      await mkdir(root, { recursive: true });
+      const file = sp.join(root, 'tracked.txt');
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const helper = state.createHelper(root);
+      const listed = new ListedFileSnapshots();
+      const scan = (initial = false) =>
+        state.handler.readDirectory(root, initial, helper, undefined, root, 0, listed);
+      const events: string[] = [];
+      watcher.on(EV.ALL, (event) => events.push(event));
+      // Only the rescans can report writes when the native callbacks were dropped.
+      backendTesting.setNativeWatchFactory(() => createFakeNativeWatcher());
+      try {
+        await write(file, 'one');
+        await scan(true);
+        await unlink(file);
+        await scan();
+        await write(file, 'recreated');
+        await scan();
+        deepEqual(events, [EV.ADD, EV.UNLINK, EV.ADD]);
+        await write(file, 'rewritten after recreation');
+        await scan();
+        deepEqual(events, [EV.ADD, EV.UNLINK, EV.ADD, EV.CHANGE]);
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
+    it('should report writes to listed files whose callbacks overflowed', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('tracked.txt');
+      await write(file, 'one');
+      const listeners = new Map<string, WatchListener<string>>();
+      // Windows hands the factory the native (realpath) spelling.
+      const nativeKey = (path: string) => realpathSync.native(path);
+      backendTesting.setNativeWatchFactory((path, _options, listener) => {
+        listeners.set(nativeKey(path), listener);
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const changeSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.CHANGE, changeSpy).on(EV.ADD, (path) => {
+        if (sp.resolve(path) !== sp.resolve(file)) return;
+        writeFileSync(file, 'rewritten');
+        const listener = listeners.get(nativeKey(context.currentDir))!;
+        for (let index = 0; index <= 1024; index++) listener('rename', `ghost-${index}.txt`);
+      });
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+
+        ok(calledWith(changeSpy, [sp.resolve(file)]) || calledWith(changeSpy, [file]));
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
+    it('should not emit a spurious change when a file is deleted and recreated across buffer overflows', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('tracked.txt');
+      await write(file, 'one');
+      const listeners = new Map<string, WatchListener<string>>();
+      const nativeKey = (path: string) => realpathSync.native(path);
+      backendTesting.setNativeWatchFactory((path, _options, listener) => {
+        listeners.set(nativeKey(path), listener);
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const isTarget = (path: string) => sp.resolve(path) === sp.resolve(file);
+      let adds = 0;
+      let unlinks = 0;
+      let changes = 0;
+      const overflow = () => {
+        const listener = listeners.get(nativeKey(context.currentDir))!;
+        for (let index = 0; index <= 1024; index++) listener('rename', `ghost-${index}.txt`);
+      };
+      watcher
+        .on(EV.ADD, (path) => {
+          if (!isTarget(path)) return;
+          if (++adds === 1) {
+            unlinkSync(file);
+            overflow();
+          }
+        })
+        .on(EV.UNLINK, (path) => {
+          if (!isTarget(path)) return;
+          unlinks++;
+          writeFileSync(file, 'recreated-with-longer-content');
+          overflow();
+        })
+        .on(EV.CHANGE, (path) => {
+          if (isTarget(path)) changes++;
+        });
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+
+        equal(adds, 2);
+        equal(unlinks, 1);
+        equal(changes, 0);
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
+    it('should not duplicate a change already replayed before a subsequent buffer overflow', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('tracked.txt');
+      await write(file, 'one');
+      const listeners = new Map<string, WatchListener<string>>();
+      const nativeKey = (path: string) => realpathSync.native(path);
+      backendTesting.setNativeWatchFactory((path, _options, listener) => {
+        listeners.set(nativeKey(path), listener);
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+      WATCHERS.push(watcher);
+      const isTarget = (path: string) => sp.resolve(path) === sp.resolve(file);
+      let changes = 0;
+      let overflowed = false;
+      watcher
+        .on(EV.ADD, (path) => {
+          if (!isTarget(path)) return;
+          writeFileSync(file, 'rewritten');
+          const listener = listeners.get(nativeKey(context.currentDir))!;
+          listener('change', sp.basename(file));
+        })
+        .on(EV.CHANGE, (path) => {
+          if (!isTarget(path)) return;
+          changes++;
+          if (!overflowed) {
+            overflowed = true;
+            const listener = listeners.get(nativeKey(context.currentDir))!;
+            for (let index = 0; index <= 1024; index++) listener('rename', `ghost-${index}.txt`);
+          }
+        });
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+
+        equal(changes, 1);
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+
     if (canUseRecursiveWatch) {
       it('should subscribe nested directories after a recursive handle falls back', async () => {
         await mkdir(dpath('nested/deeper'), { recursive: true });
@@ -3391,5 +4661,585 @@ export function registerV6Tests(context: TestHarness): void {
         }
       });
     }
+
+    it('should cancel superseded per-path policy timers and suppress in-flight alwaysStat after removal', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const filePath = dpath('single-state.txt');
+      await write(filePath, 'hello');
+      const scheduler = new VirtualScheduler();
+      const watcher = new chokidar.FSWatcher(
+        {
+          atomic: 1000,
+          alwaysStat: true,
+          awaitWriteFinish: { pollInterval: 1000, stabilityThreshold: 1000 },
+        },
+        scheduler
+      );
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+
+      // Transitioning pending-unlink -> awaiting-write-finish supersedes the unlink timer.
+      await state.emitEvent(EV.UNLINK, filePath);
+      equal(state.eventStates.get(logicalPathKey(filePath))?.kind, 'pending-unlink');
+      equal(scheduler.activeCount, 1);
+      state.awaitWriteFinish(filePath, 1000, EV.ADD, () => {});
+      equal(state.eventStates.get(logicalPathKey(filePath))?.kind, 'awaiting-write-finish');
+      equal(scheduler.activeCount, 1);
+
+      // Removing a path while alwaysStat is in flight cancels the stale emission.
+      state.events.cancelPath(filePath);
+      equal(scheduler.activeCount, 0);
+      const addSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, addSpy);
+      const pendingEmit = state.emitEvent(EV.ADD, filePath);
+      state.events.onPathRemoved(filePath);
+      await pendingEmit;
+      equal(addSpy.callCount, 0);
+    });
+
+    it('should close a multi-level missing root wait on unwatch and step down without adopting siblings', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const missingDeep = dpath('missing-a/missing-b/target.txt');
+      const watcher = cwatch(missingDeep, {
+        backend: 'native',
+        ignoreInitial: true,
+        atomic: false,
+      });
+      await waitForWatcher(watcher);
+      const state = internals(watcher);
+      ok(state.closers.has(logicalPathKey(missingDeep)));
+
+      watcher.unwatch(missingDeep);
+      equal(state.closers.size, 0);
+      await watcher.close();
+
+      // Now verify stepping down when intermediate ancestors appear: siblings are never adopted.
+      const stepWatcher = cwatch(missingDeep, {
+        backend: 'native',
+        ignoreInitial: true,
+        atomic: false,
+      });
+      await waitForWatcher(stepWatcher);
+      if (isMacos) await delay(200);
+      const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+      stepWatcher.on(EV.ALL, allSpy);
+
+      await mkdir(dpath('missing-a/missing-b'), { recursive: true });
+      await delay(isMacos ? 300 : 150);
+      await write(dpath('missing-a/sibling-a.txt'), 'ignored sibling');
+      await write(dpath('missing-a/missing-b/sibling-b.txt'), 'ignored sibling');
+      await write(missingDeep, 'arrived');
+      await waitFor([[allSpy, 1, [EV.ADD, missingDeep]]]);
+      await delay(150);
+      deepEqual(
+        allSpy.calls.filter(([, path]) => path !== missingDeep),
+        []
+      );
+    });
+
+    it('should not leave a broken followed symlink stuck in symlinkPaths across rescans', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const target = dpath('later-target.txt');
+      const link = dpath('initially-broken-link.txt');
+      await symlink(target, link, 'file');
+      const watcher = cwatch(context.currentDir, {
+        backend: 'native',
+        followSymlinks: true,
+        ignoreInitial: false,
+        atomic: false,
+      });
+      await waitForWatcher(watcher);
+      const state = internals(watcher);
+      equal(state.symlinkPaths.has(logicalPathKey(link)), false);
+
+      const addSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, addSpy);
+      await write(target, 'now valid');
+      await state.handler.readDirectory(
+        context.currentDir,
+        false,
+        state.createHelper(context.currentDir),
+        undefined,
+        context.currentDir,
+        0
+      );
+      await waitFor([[addSpy, 1, [link]]]);
+      equal(state.symlinkPaths.get(logicalPathKey(link)), await realpath(target));
+    });
+
+    it('should bound native resubscribes on repeated handle failures and close cleanly when detached', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const targetKey = realpathSync.native(context.currentDir);
+      let opened = 0;
+      const watchers: ReturnType<typeof createFakeNativeWatcher>[] = [];
+      backendTesting.setNativeWatchFactory((watchPath) => {
+        const fake = createFakeNativeWatcher();
+        if (realpathSync.native(watchPath) === targetKey) {
+          opened += 1;
+          watchers.push(fake);
+        }
+        return fake;
+      });
+      const watcher = new chokidar.FSWatcher({ backend: 'native', ignoreInitial: true });
+      WATCHERS.push(watcher);
+      const errorSpy = createSpy<[unknown], void>();
+      watcher.on(EV.ERROR, errorSpy);
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(context.currentDir);
+        await ready;
+        equal(opened, 1);
+
+        // 3 consecutive failures re-subscribe 3 times (4 opens total); 4th failure detaches.
+        for (let i = 0; i < 4; i++) {
+          const failure = Object.assign(new Error(`failure ${i}`), { code: 'EIO' });
+          equal(await backendTesting.failNativeWatch(context.currentDir, failure), true);
+        }
+        equal(opened, 4);
+        equal(
+          await backendTesting.failNativeWatch(
+            context.currentDir,
+            Object.assign(new Error('after detach'), { code: 'EIO' })
+          ),
+          false
+        );
+        equal(errorSpy.callCount, 4);
+        await watcher.close();
+        equal(backendTesting.nativeResourceCount(), 0);
+      } finally {
+        await watcher.close();
+        backendTesting.setNativeWatchFactory();
+      }
+    });
+  });
+
+  describe('security regressions', () => {
+    if (!isWindows) {
+      it('should bound symlink DAG traversal linearly instead of blowing up exponentially', async () => {
+        const dagRoot = dpath('symlink-dag');
+        const depth = 14; // 2^14 = 16,384 logical paths if unbounded
+        for (let i = 0; i <= depth; i++) {
+          await mkdir(sp.join(dagRoot, `d${i}`), { recursive: true });
+        }
+        for (let i = 0; i < depth; i++) {
+          await symlink(sp.join('..', `d${i + 1}`), sp.join(dagRoot, `d${i}`, 'a'));
+          await symlink(sp.join('..', `d${i + 1}`), sp.join(dagRoot, `d${i}`, 'b'));
+        }
+        await write(sp.join(dagRoot, `d${depth}`, 'leaf.txt'), 'leaf');
+
+        const backends: Array<'native' | 'native-recursive' | 'polling'> = canUseRecursiveWatch
+          ? ['native', 'native-recursive', 'polling']
+          : ['native', 'polling'];
+        for (const backend of backends) {
+          const added: string[] = [];
+          const watcher = cwatch(sp.join(dagRoot, 'd0'), {
+            backend,
+            pollingInterval: 50,
+            atomic: false,
+          });
+          watcher.on(EV.ADD, (path) => added.push(path));
+          await waitForWatcher(watcher);
+
+          const watchedCount = Object.keys(watcher.getWatched()).length;
+          ok(
+            watchedCount < 100,
+            `expected bounded watched directories for ${backend}, got ${watchedCount}`
+          );
+          ok(
+            added.some((path) => path.endsWith(`${sp.sep}leaf.txt`)),
+            `expected leaf.txt to be discovered under ${backend}`
+          );
+          await watcher.close();
+        }
+      });
+
+      it('should watch five direct symlink roots and two nested symlink aliases to the same target', async () => {
+        const root = dpath('symlink-aliases');
+        const shared = sp.join(root, 'shared');
+        await mkdir(shared, { recursive: true });
+        await write(sp.join(shared, 'item.txt'), 'ok');
+
+        // 5 explicitly requested symlink roots pointing to the same target.
+        const directRoots: string[] = [];
+        for (let i = 0; i < 5; i++) {
+          const alias = sp.join(root, `direct-${i}`);
+          await symlink(shared, alias);
+          directRoots.push(alias);
+        }
+        const directAdded: string[] = [];
+        const directWatcher = cwatch(directRoots, { backend: 'native', atomic: false });
+        directWatcher.on(EV.ADD, (path) => directAdded.push(path));
+        await waitForWatcher(directWatcher);
+        for (const alias of directRoots) {
+          ok(
+            directAdded.includes(sp.join(alias, 'item.txt')),
+            `expected explicit symlink root ${alias} to discover item.txt`
+          );
+        }
+        await directWatcher.close();
+
+        // 2 nested symlink aliases (workspace/pkgA(link)/shared(link) and pkgB(link)/shared(link)).
+        const ws = sp.join(root, 'ws');
+        const pkgA = sp.join(root, 'pkg-a');
+        const pkgB = sp.join(root, 'pkg-b');
+        await mkdir(ws, { recursive: true });
+        await mkdir(pkgA, { recursive: true });
+        await mkdir(pkgB, { recursive: true });
+        await symlink(shared, sp.join(pkgA, 'shared'));
+        await symlink(shared, sp.join(pkgB, 'shared'));
+        await symlink(pkgA, sp.join(ws, 'a'));
+        await symlink(pkgB, sp.join(ws, 'b'));
+
+        const nestedAdded: string[] = [];
+        const nestedWatcher = cwatch(ws, { backend: 'native', atomic: false });
+        nestedWatcher.on(EV.ADD, (path) => nestedAdded.push(path));
+        await waitForWatcher(nestedWatcher);
+        ok(nestedAdded.includes(sp.join(ws, 'a', 'shared', 'item.txt')));
+        ok(nestedAdded.includes(sp.join(ws, 'b', 'shared', 'item.txt')));
+        await nestedWatcher.close();
+      });
+
+      it('should not loop infinitely when watching a missing file inside an unreadable directory', async () => {
+        const root = dpath('unreadable-missing');
+        const locked = sp.join(root, 'locked');
+        await mkdir(locked, { recursive: true });
+        const missing = sp.join(locked, 'missing.txt');
+
+        let watchCalls = 0;
+        const errors: unknown[] = [];
+        backendTesting.setNativeWatchFactory((watchPath, _options, _listener) => {
+          if (sp.resolve(watchPath) === sp.resolve(locked)) {
+            watchCalls += 1;
+            throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+          }
+          return createFakeNativeWatcher();
+        });
+        try {
+          const watcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+          WATCHERS.push(watcher);
+          watcher.on(EV.ERROR, (err) => errors.push(err));
+          const ready = new Promise<void>((resolve) => watcher.once(EV.READY, resolve));
+          watcher.add(missing);
+          await ready;
+          equal(watchCalls, 1);
+          equal(errors.length, 1);
+          await watcher.close();
+        } finally {
+          backendTesting.setNativeWatchFactory();
+        }
+
+        if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+          await chmod(locked, 0o000);
+          try {
+            const realErrors: unknown[] = [];
+            const realWatcher = new chokidar.FSWatcher({ backend: 'native', atomic: false });
+            WATCHERS.push(realWatcher);
+            realWatcher.on(EV.ERROR, (err) => realErrors.push(err));
+            const ready = new Promise<void>((resolve) => realWatcher.once(EV.READY, resolve));
+            realWatcher.add(missing);
+            await ready;
+            ok(realErrors.length >= 1 && realErrors.length <= 2);
+            await realWatcher.close();
+          } finally {
+            await chmod(locked, 0o700);
+          }
+        }
+      });
+
+      it('should stop subdirectory self-cycles on first hop under native-recursive', async () => {
+        const root = dpath('recursive-sub-cycle');
+        const sub = sp.join(root, 'sub');
+        await mkdir(sub, { recursive: true });
+        await write(sp.join(sub, 'file.txt'), 'ok');
+        await symlink(sub, sp.join(sub, 'loop'));
+
+        backendTesting.setRecursiveWatchFactory(() => createFakeNativeWatcher());
+        const watcher = new chokidar.FSWatcher({
+          backend: 'native-recursive',
+          atomic: false,
+        });
+        WATCHERS.push(watcher);
+        const added: string[] = [];
+        const dirs: string[] = [];
+        watcher.on(EV.ADD, (path) => added.push(path));
+        watcher.on(EV.ADD_DIR, (path) => dirs.push(path));
+
+        try {
+          const ready = waitForWatcher(watcher);
+          watcher.add(root);
+          await ready;
+
+          ok(added.includes(sp.join(sub, 'file.txt')));
+          ok(dirs.includes(sp.join(sub, 'loop')));
+          equal(
+            added.some((path) => path.includes(`${sp.sep}loop${sp.sep}`)),
+            false
+          );
+          equal(
+            dirs.some((path) => path.includes(`${sp.sep}loop${sp.sep}`)),
+            false
+          );
+        } finally {
+          await watcher.close();
+          backendTesting.setRecursiveWatchFactory();
+        }
+      });
+
+      it('should not dereference symlinks inside the scanner stream', async () => {
+        const root = dpath('no-follow-scanner');
+        await mkdir(root, { recursive: true });
+        await write(sp.join(root, 'target.txt'), 'ok');
+        await symlink(root, sp.join(root, 'circular'));
+        await symlink(sp.join(root, 'does-not-exist'), sp.join(root, 'dangling'));
+
+        const watcher = new chokidar.FSWatcher({ followSymlinks: false });
+        WATCHERS.push(watcher);
+        const stream = internals(watcher).createScanStream(root, { depth: 0 });
+        ok(stream);
+        const warns: unknown[] = [];
+        const entries: string[] = [];
+        stream.on('warn', (err) => warns.push(err));
+        await new Promise<void>((resolve, reject) => {
+          stream.on('data', (entry) => entries.push(entry.path));
+          stream.once(EV.ERROR, reject);
+          stream.once('end', resolve);
+        });
+        equal(warns.length, 0);
+        ok(entries.includes('circular'));
+        ok(entries.includes('dangling'));
+        ok(entries.includes('target.txt'));
+
+        // Targeted preFilter skips sibling symlinks before stat/lstat.
+        const targeted = internals(watcher).createScanStream(root, {
+          depth: 0,
+          preFilter: (entry) => entry.path === 'target.txt',
+        });
+        ok(targeted);
+        const targetedEntries: string[] = [];
+        const targetedWarns: unknown[] = [];
+        targeted.on('warn', (err) => targetedWarns.push(err));
+        await new Promise<void>((resolve, reject) => {
+          targeted.on('data', (entry) => targetedEntries.push(entry.path));
+          targeted.once(EV.ERROR, reject);
+          targeted.once('end', resolve);
+        });
+        deepEqual(targetedEntries, ['target.txt']);
+        equal(targetedWarns.length, 0);
+      });
+    }
+
+    it('should enforce stats-based directory ignored predicates on runtime native-recursive triggers', async () => {
+      const root = dpath('recursive-stats-ignore');
+      const secret = sp.join(root, 'secret');
+      const pub = sp.join(root, 'public');
+      await mkdir(secret, { recursive: true });
+      await mkdir(pub, { recursive: true });
+      await write(sp.join(secret, 'initial.txt'), 'secret');
+      await write(sp.join(pub, 'initial.txt'), 'public');
+
+      let publish!: (event: 'rename' | 'change', filename: string | null) => void;
+      backendTesting.setRecursiveWatchFactory((_path, _options, listener) => {
+        publish = listener;
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        atomic: false,
+        ignored: (path, stats) => Boolean(stats?.isDirectory() && sp.basename(path) === 'secret'),
+      });
+      WATCHERS.push(watcher);
+      const events: Array<[EventName, string]> = [];
+      watcher.on(EV.ALL, (event, path) => events.push([event, path]));
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(root);
+        await ready;
+
+        equal(
+          events.some(([, path]) => path.includes(`${sp.sep}secret`)),
+          false
+        );
+
+        events.length = 0;
+        const runtimeSecret = sp.join(secret, 'runtime.txt');
+        const nestedSecret = sp.join(secret, 'sub', 'deep.txt');
+        const runtimePublic = sp.join(pub, 'runtime.txt');
+        await mkdir(sp.dirname(nestedSecret), { recursive: true });
+        await write(runtimeSecret, 'still-secret');
+        await write(nestedSecret, 'deep-secret');
+        await write(runtimePublic, 'allowed');
+
+        publish('rename', sp.join('secret', 'runtime.txt'));
+        publish('rename', sp.join('secret', 'sub', 'deep.txt'));
+        publish('rename', sp.join('public', 'runtime.txt'));
+        await internals(watcher).drainTasks();
+
+        equal(
+          events.some(([, path]) => path.includes(`${sp.sep}secret`)),
+          false
+        );
+        equal(internals(watcher).watched.has(logicalPathKey(secret)), false);
+        ok(events.some(([event, path]) => event === EV.ADD && path === runtimePublic));
+      } finally {
+        await watcher.close();
+        backendTesting.setRecursiveWatchFactory();
+      }
+    });
+
+    if (isLinux) {
+      it('should not retire the shared Linux native handle when unlinking a same-named child', async () => {
+        const root = dpath('same-name');
+        await mkdir(root, { recursive: true });
+        // Ensure directory birthtime predates the coarse kernel timestamp tick.
+        await delay(70);
+
+        let opened = 0;
+        backendTesting.setNativeWatchFactory((path, options, listener) => {
+          if (sp.resolve(path) === sp.resolve(root)) opened += 1;
+          return nativeWatch(path, options, listener);
+        });
+        const watcher = new chokidar.FSWatcher({
+          backend: 'native',
+          ignoreInitial: true,
+          atomic: false,
+        });
+        WATCHERS.push(watcher);
+        const state = internals(watcher);
+        const originalRead = state.handler.readDirectory.bind(state.handler);
+        let rescans = 0;
+        state.handler.readDirectory = (...args) => {
+          if (sp.resolve(args[0]) === sp.resolve(root)) rescans += 1;
+          return originalRead(...args);
+        };
+
+        try {
+          const ready = waitForWatcher(watcher);
+          watcher.add(root);
+          await ready;
+          equal(opened, 1);
+          rescans = 0;
+
+          const sameNamedChild = sp.join(root, sp.basename(root));
+          for (let i = 0; i < 4; i++) {
+            await write(sameNamedChild, `v${i}`);
+            await delay(30);
+            await unlink(sameNamedChild);
+            await delay(30);
+          }
+          await state.drainTasks();
+          equal(opened, 1);
+          equal(rescans, 0);
+
+          // Actual directory delete+recreate must still retire and re-establish the handle.
+          const addSpy = createSpy<EmitArgs, void>();
+          watcher.on(EV.ADD, addSpy);
+          rmSync(root, { recursive: true });
+          mkdirSync(root);
+          await delay(100);
+          const after = sp.join(root, 'after-replace.txt');
+          await write(after, 'ok');
+          await waitFor([[addSpy, 1, [after]]]);
+          ok(opened >= 2);
+        } finally {
+          await watcher.close();
+          backendTesting.setNativeWatchFactory();
+        }
+      });
+    }
+
+    it('should drop ignored triggers before the recursive replay buffer and bound overflow rescans', async () => {
+      const root = dpath('replay-livelock');
+      const noisy = sp.join(root, 'noisy');
+      await mkdir(noisy, { recursive: true });
+      await write(sp.join(root, 'ok.txt'), 'ok');
+
+      let publish!: (event: 'rename' | 'change', filename: string | null) => void;
+      backendTesting.setRecursiveWatchFactory((_path, _options, listener) => {
+        publish = listener;
+        return createFakeNativeWatcher();
+      });
+      const watcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        ignored: noisy,
+        atomic: false,
+      });
+      WATCHERS.push(watcher);
+      const state = internals(watcher);
+      const originalRescan = state.handler.rescanRecursiveTree.bind(state.handler);
+      let rescanCount = 0;
+      state.handler.rescanRecursiveTree = async (...args) => {
+        rescanCount += 1;
+        return originalRescan(...args);
+      };
+      const originalScan = state.handler.scanRecursiveTree.bind(state.handler);
+      let injectedIgnoredStorm = false;
+      state.handler.scanRecursiveTree = (...args) => {
+        if (!injectedIgnoredStorm) {
+          injectedIgnoredStorm = true;
+          for (let i = 0; i < 2000; i++) {
+            publish('rename', sp.join('noisy', `burst-${i}.txt`));
+          }
+        }
+        return originalScan(...args);
+      };
+
+      try {
+        const ready = waitForWatcher(watcher);
+        watcher.add(root);
+        await ready;
+        equal(rescanCount, 0);
+      } finally {
+        await watcher.close();
+        backendTesting.setRecursiveWatchFactory();
+      }
+
+      // Now verify an unbounded storm of non-ignored triggers still settles `ready`.
+      let stormPublish!: (event: 'rename' | 'change', filename: string | null) => void;
+      backendTesting.setRecursiveWatchFactory((_path, _options, listener) => {
+        stormPublish = listener;
+        return createFakeNativeWatcher();
+      });
+      const stormWatcher = new chokidar.FSWatcher({
+        backend: 'native-recursive',
+        atomic: false,
+      });
+      WATCHERS.push(stormWatcher);
+      const stormState = internals(stormWatcher);
+      const stormOriginalRescan = stormState.handler.rescanRecursiveTree.bind(stormState.handler);
+      let stormRescans = 0;
+      let stormTriggerOverflow = true;
+      stormState.handler.rescanRecursiveTree = async (...args) => {
+        stormRescans += 1;
+        if (stormTriggerOverflow && stormRescans <= 10) {
+          for (let i = 0; i <= 1024; i++) {
+            stormPublish('rename', `storm-${stormRescans}-${i}.txt`);
+          }
+        }
+        return stormOriginalRescan(...args);
+      };
+      const stormOriginalScan = stormState.handler.scanRecursiveTree.bind(stormState.handler);
+      let triggeredInitial = false;
+      stormState.handler.scanRecursiveTree = (...args) => {
+        if (!triggeredInitial) {
+          triggeredInitial = true;
+          for (let i = 0; i <= 1024; i++) {
+            stormPublish('rename', `initial-storm-${i}.txt`);
+          }
+        }
+        return stormOriginalScan(...args);
+      };
+
+      try {
+        const ready = waitForWatcher(stormWatcher);
+        stormWatcher.add(root);
+        await ready;
+        stormTriggerOverflow = false;
+        ok(stormRescans >= 1 && stormRescans <= 6, `expected bounded rescans, got ${stormRescans}`);
+      } finally {
+        await stormWatcher.close();
+        backendTesting.setRecursiveWatchFactory();
+      }
+    });
   });
 }

@@ -107,20 +107,20 @@ chokidar.watch('dir-or-file', {
 
 #### Filtering
 
-- `ignored` (default: none). One matcher or an array of matchers. The whole path is tested (as
-  passed to `watch()`, joined with `cwd` if set), not just the basename. Ignoring a directory
-  ignores everything inside it. Directories above a path passed to `watch()` / `add()` are never
-  ignored, so a missing path is still watched through its parent; their other contents are still
-  filtered. A matcher is one of:
-  - a **string**: an exact path. Relative strings are resolved against `cwd` (or the process
-    cwd). Globs are not supported; see [upgrading](#upgrading) for the replacement pattern.
-  - a **RegExp**: tested against the whole path with forward slashes, on Windows too, e.g.
-    `/(^|\/)\../` for dotfiles or `/\/node_modules\//`.
-  - a **function** `(path, stats?) => boolean`: may be called twice per path, first with the path
-    only, then with the path and its [`fs.Stats`](https://nodejs.org/api/fs.html#class-fsstats), so
-    guard stat-based checks with `stats?.isFile()`.
-  - an **object** `{ path, recursive?: boolean }`: an exact path, plus its subtree when
-    `recursive` is true.
+- `ignored` (default: none). One matcher or an array of matchers. Chokidar tests the whole
+  path passed to `watch()`, joined with `cwd` if set. It can watch a missing path through a
+  parent that a predicate excludes. A recursive path exclusion also excludes the requested
+  child. With `followSymlinks` enabled, string and object paths match both the given path
+  and its resolved symlink target.
+  - A **string** excludes the path and its descendants. Relative strings are resolved
+    against `cwd` (or the process cwd). For glob alternatives, see [upgrading](#upgrading).
+  - A **RegExp** tests the whole path with forward slashes, including on Windows.
+    Examples include `/(^|\/)\../` for dotfiles and `/\/node_modules\//`.
+  - A **function** `(path, stats?) => boolean` can receive the path alone or with its
+    [`fs.Stats`](https://nodejs.org/api/fs.html#class-fsstats). Guard stat-based checks
+    with `stats?.isFile()`.
+  - An **object** `{ path, recursive?: boolean }` matches the exact path and, when
+    `recursive` is true, its subtree.
 - `ignoreInitial` (default: `false`). When `true`, `add` / `addDir` are not emitted for paths
   discovered during the initial scan (before `ready`).
 - `followSymlinks` (default: `true`). When `false`, symlinks are watched as themselves rather
@@ -129,6 +129,9 @@ chokidar.watch('dir-or-file', {
   relative to it.
 - `depth` (default: `undefined`, unlimited). Maximum number of subdirectory levels to traverse.
   `Infinity` means unlimited.
+
+Paths can change between a watcher event and your application's next file operation.
+When watching untrusted directories, enforce access restrictions when opening files.
 
 #### Backend
 
@@ -142,9 +145,10 @@ chokidar.watch('dir-or-file', {
   - `polling` uses Chokidar's stat-based polling scheduler. Useful for network and other
     non-standard filesystems; uses more CPU.
 - `pollingInterval` (default: `100`) and `pollingBinaryInterval` (default: `300`, for recognized
-  binary file extensions): polling periods in milliseconds, polling backend only. Polling compares
-  size, modification time, existence, and (except on Windows) inode between polls; an in-place
-  write that changes none of these is not detected.
+  binary file extensions): polling periods in milliseconds, polling backend only. The polling
+  backend requires them to be greater than zero; other backends replace an unusable value with the
+  default. Polling compares size, modification time, mode, existence, and (except on Windows) inode
+  between polls; an in-place write that changes none of these is not detected.
 - Environment overrides: `CHOKIDAR_USEPOLLING` forces polling when truthy and disables it when
   falsy, even if `backend: 'polling'` is set in code; `CHOKIDAR_INTERVAL` overrides
   `pollingInterval`.

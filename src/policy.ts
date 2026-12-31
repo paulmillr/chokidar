@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
 import * as sp from 'node:path';
 import {
   EVENTS,
@@ -16,30 +16,35 @@ import {
   type Path,
   type Scheduler,
   type SchedulerTimer,
-  type Throttler,
-  type ThrottleType,
 } from './runtime.js';
 import { LifecycleScope } from './tree.js';
 
-export type PendingWrite = { lastChange: number; cancelWait: () => EventName };
+export type PendingWrite = {
+  lastChange: number;
+  event: EventName;
+  phase: 'scheduled' | 'stat-in-flight';
+  timer?: SchedulerTimer;
+  cancelWait: () => EventName;
+};
+
 export type PendingChangeEmission = {
   path: Path;
   stats?: Stats;
   replay: boolean;
-  /** A held leading change that reported an empty file; `release` publishes it. */
+  suppressedCount: number;
+  windowTimer: SchedulerTimer;
   held?: { timer: SchedulerTimer; release: () => void };
 };
 
-/** A file `add` held while its stats showed an empty file. */
-type HeldAdd = { path: Path; stats?: Stats; timer?: SchedulerTimer; release: () => void };
+export type PathEventState =
+  | { kind: 'held-add'; path: Path; stats?: Stats; timer?: SchedulerTimer; release: () => void }
+  | { kind: 'pending-unlink'; event: EmitArgsWithName; timer: SchedulerTimer }
+  | ({ kind: 'awaiting-write-finish' } & PendingWrite)
+  | ({ kind: 'change-window' } & PendingChangeEmission);
 
-/**
- * `writeFile` creates or truncates before it writes, and a callback can stat the
- * file in between (always on Windows with Node 22/24). An `add` or leading
- * `change` that sees an empty file is held until the data arrives, at most this
- * long: one event, with the written stats.
- */
+// Hold empty-file add / leading change briefly so truncate-then-write emits one event with data.
 const EMPTY_FILE_HOLD = 10;
+const CHANGE_BURST_WINDOW = 50;
 
 type EventPolicyContext = {
   options: FSWInstanceOptions;
@@ -49,6 +54,7 @@ type EventPolicyContext = {
   capturePathGeneration: () => number;
   isPathGenerationActive: (path: Path, generation: number) => boolean;
   isReady: () => boolean;
+  isIgnored: (path: Path, stats?: Stats) => boolean;
   remove: (directory: string, item: string) => void;
   handleError: (error: unknown) => void;
   publish: (event: EventName, args: EmitArgs | EmitErrorArgs) => void;
@@ -59,20 +65,16 @@ function isEmptyFile(stats: Stats | undefined): boolean {
 }
 
 function sameChangeStats(left: Stats | undefined, right: Stats | undefined): boolean {
-  if (left === undefined || right === undefined) return false;
+  if (!left || !right) return false;
   const a = statIdentity(left);
   const b = statIdentity(right);
-  return a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino;
+  return a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && a.mode === b.mode;
 }
 
 /** Converts truthful tree transitions into the public, timing-aware event API. */
 export class EventPolicy {
-  readonly pendingWrites: Map<string, PendingWrite> = new Map();
-  readonly pendingUnlinks: Map<string, { event: EmitArgsWithName; timer: SchedulerTimer }> =
-    new Map();
-  readonly pendingChanges: Map<string, PendingChangeEmission> = new Map();
-  readonly heldAdds: Map<string, HeldAdd> = new Map();
-  readonly throttled: Map<ThrottleType, Map<string, Throttler>> = new Map();
+  readonly states: Map<string, PathEventState> = new Map();
+  private readonly inFlightStats: Map<string, symbol> = new Map();
   private readonly context: EventPolicyContext;
 
   constructor(context: EventPolicyContext) {
@@ -84,16 +86,37 @@ export class EventPolicy {
     return this.context.options.cwd ? sp.relative(this.context.options.cwd, path) : path;
   }
 
-  private dropHeldAdd(logicalKey: string): void {
-    const held = this.heldAdds.get(logicalKey);
-    if (held) this.context.scheduler.clearTimeout(held.timer);
-    this.heldAdds.delete(logicalKey);
+  private isLive(key: string, generation: number, pathGeneration: number): boolean {
+    return (
+      !this.context.isClosed() &&
+      this.context.lifecycle.isActive(generation) &&
+      this.context.isPathGenerationActive(key, pathGeneration)
+    );
   }
 
-  private dropPendingChange(logicalKey: string): void {
-    const pending = this.pendingChanges.get(logicalKey);
-    if (pending?.held) this.context.scheduler.clearTimeout(pending.held.timer);
-    this.pendingChanges.delete(logicalKey);
+  private publishEntry(event: EventName, sourcePath: Path, stats?: Stats): void {
+    if (this.context.isIgnored(sourcePath, stats)) return;
+    const args: EmitArgs = [this.presentPath(sourcePath)];
+    if (stats) args.push(stats);
+    this.context.publish(event, args);
+  }
+
+  private clearStateTimers(state: PathEventState): void {
+    if (state.kind === 'change-window') {
+      this.context.scheduler.clearTimeout(state.windowTimer);
+      if (state.held) this.context.scheduler.clearTimeout(state.held.timer);
+      state.held = undefined;
+      return;
+    }
+    this.context.scheduler.clearTimeout(state.timer);
+    state.timer = undefined;
+  }
+
+  private cancelState(logicalKey: string): void {
+    const state = this.states.get(logicalKey);
+    if (!state) return;
+    this.states.delete(logicalKey);
+    this.clearStateTimers(state);
   }
 
   private setTimeout(callback: () => void, delay: number): SchedulerTimer {
@@ -102,9 +125,19 @@ export class EventPolicy {
     return timer;
   }
 
+  onPathRemoved(path: Path): boolean {
+    const logicalKey = logicalPathKey(path);
+    this.inFlightStats.delete(logicalKey);
+    const state = this.states.get(logicalKey);
+    return Boolean(
+      this.context.options.awaitWriteFinish &&
+      state?.kind === 'awaiting-write-finish' &&
+      state.cancelWait() === EVENTS.ADD
+    );
+  }
+
   async emit(event: EventName, path: Path, stats?: Stats): Promise<void> {
     if (this.context.isClosed()) return;
-
     const { options, scheduler } = this.context;
     const sourcePath = path;
     const logicalKey = logicalPathKey(path);
@@ -114,141 +147,157 @@ export class EventPolicy {
     const args: EmitArgs | EmitErrorArgs = [path];
     if (stats != null) args.push(stats);
 
-    const heldAdd = this.heldAdds.get(logicalKey);
-    if (heldAdd) {
+    let current = this.states.get(logicalKey);
+    if (current?.kind === 'held-add') {
       if (event === EVENTS.CHANGE) {
-        // The data of a held create landed: announce the file with it.
-        heldAdd.path = sourcePath;
-        if (stats) heldAdd.stats = stats;
-        if (!isEmptyFile(stats)) heldAdd.release();
+        current.path = sourcePath;
+        if (stats) current.stats = stats;
+        if (!isEmptyFile(stats)) current.release();
         return;
       }
-      // Any other event for the path follows the add it held back.
-      heldAdd.release();
-    }
-
-    if (event === EVENTS.UNLINK || event === EVENTS.UNLINK_DIR) {
-      this.dropPendingChange(logicalKey);
-      this.throttled.get(EVENTS.CHANGE)?.get(logicalKey)?.clear(false);
+      current.release();
+      current = this.states.get(logicalKey);
     }
 
     const awf = options.awaitWriteFinish;
-    const pendingWrite = awf ? this.pendingWrites.get(logicalKey) : undefined;
-    if (pendingWrite) {
-      pendingWrite.lastChange = scheduler.now();
-      return;
+    if (current?.kind === 'awaiting-write-finish') {
+      if (event === EVENTS.UNLINK || event === EVENTS.UNLINK_DIR) {
+        const cancelledEvent = current.cancelWait();
+        current = undefined;
+        if (event === EVENTS.UNLINK && cancelledEvent === EVENTS.ADD) return;
+      } else if (awf) {
+        current.lastChange = scheduler.now();
+        return;
+      }
+    }
+
+    if (event === EVENTS.UNLINK || event === EVENTS.UNLINK_DIR) {
+      this.inFlightStats.delete(logicalKey);
+      if (current?.kind === 'change-window') {
+        this.cancelState(logicalKey);
+        current = undefined;
+      }
     }
 
     if (options.atomic) {
       if (event === EVENTS.UNLINK) {
-        const existing = this.pendingUnlinks.get(logicalKey);
-        if (existing) scheduler.clearTimeout(existing.timer);
-        const entry: EmitArgsWithName = [event, ...args];
-        const timer = this.setTimeout(
+        this.cancelState(logicalKey);
+        const pending: Extract<PathEventState, { kind: 'pending-unlink' }> = {
+          kind: 'pending-unlink',
+          event: [event, ...args],
+          timer: undefined as unknown as SchedulerTimer,
+        };
+        pending.timer = this.setTimeout(
           () => {
-            const pending = this.pendingUnlinks.get(logicalKey);
-            if (!pending || pending.timer !== timer) return;
-            this.pendingUnlinks.delete(logicalKey);
+            if (this.states.get(logicalKey) !== pending) return;
+            this.states.delete(logicalKey);
             if (this.context.isClosed()) return;
             const [pendingEvent, ...pendingArgs] = pending.event;
             this.context.publish(pendingEvent, pendingArgs);
           },
           typeof options.atomic === 'number' ? options.atomic : 100
         );
-        this.pendingUnlinks.set(logicalKey, { event: entry, timer });
+        this.states.set(logicalKey, pending);
         return;
       }
-      const pendingUnlink = this.pendingUnlinks.get(logicalKey);
-      if (event === EVENTS.ADD && pendingUnlink) {
-        event = EVENTS.CHANGE;
-        scheduler.clearTimeout(pendingUnlink.timer);
-        this.pendingUnlinks.delete(logicalKey);
+      if (current?.kind === 'pending-unlink') {
+        const [pendingEvent, ...pendingArgs] = current.event;
+        if (event === EVENTS.ADD || event === EVENTS.ADD_DIR) {
+          this.cancelState(logicalKey);
+          current = undefined;
+          if (event === EVENTS.ADD) {
+            event = EVENTS.CHANGE;
+          } else {
+            this.context.publish(pendingEvent, pendingArgs);
+            if (!this.isLive(logicalKey, generation, pathGeneration)) return;
+          }
+        }
       }
     }
 
     if (awf && (event === EVENTS.ADD || event === EVENTS.CHANGE) && this.context.isReady()) {
-      const awfEmit = (error?: Error, currentStats?: Stats) => {
-        if (this.context.isClosed()) return;
-        if (error) {
-          this.context.handleError(error);
-        } else if (currentStats) {
-          if (args.length > 1) args[1] = currentStats;
-          else args.push(currentStats);
-          this.context.publish(event, args);
-        }
-      };
-      this.awaitWriteFinish(path, awf.stabilityThreshold, event, awfEmit, logicalKey);
+      this.awaitWriteFinish(
+        path,
+        awf.stabilityThreshold,
+        event,
+        (error?: Error, currentStats?: Stats) => {
+          if (this.context.isClosed()) return;
+          if (error) this.context.handleError(error);
+          else if (currentStats) this.publishEntry(event, sourcePath, currentStats);
+        },
+        logicalKey
+      );
       return;
     }
 
     if (event === EVENTS.ADD && isEmptyFile(stats) && this.context.isReady()) {
-      const held: HeldAdd = {
+      this.cancelState(logicalKey);
+      const held: Extract<PathEventState, { kind: 'held-add' }> = {
+        kind: 'held-add',
         path: sourcePath,
         stats,
         release: () => {
-          this.context.scheduler.clearTimeout(held.timer);
-          if (this.heldAdds.get(logicalKey) !== held) return;
-          this.heldAdds.delete(logicalKey);
-          if (
-            this.context.isClosed() ||
-            !this.context.lifecycle.isActive(generation) ||
-            !this.context.isPathGenerationActive(logicalKey, pathGeneration)
-          ) {
-            return;
+          scheduler.clearTimeout(held.timer);
+          held.timer = undefined;
+          if (this.states.get(logicalKey) !== held) return;
+          this.states.delete(logicalKey);
+          if (this.isLive(logicalKey, generation, pathGeneration)) {
+            this.publishEntry(EVENTS.ADD, held.path, held.stats);
           }
-          const heldArgs: EmitArgs = [this.presentPath(held.path)];
-          if (held.stats) heldArgs.push(held.stats);
-          this.context.publish(EVENTS.ADD, heldArgs);
         },
       };
       held.timer = this.setTimeout(held.release, EMPTY_FILE_HOLD);
-      this.heldAdds.set(logicalKey, held);
+      this.states.set(logicalKey, held);
       return;
     }
 
     if (event === EVENTS.CHANGE) {
-      const throttler = this.throttle(EVENTS.CHANGE, sourcePath, 50, (suppressedCount) => {
-        const pending = this.pendingChanges.get(logicalKey);
-        this.dropPendingChange(logicalKey);
-        if (
-          suppressedCount > 0 &&
-          pending?.replay &&
-          this.context.lifecycle.isActive(generation) &&
-          this.context.isPathGenerationActive(logicalKey, pathGeneration)
-        ) {
-          void this.emit(EVENTS.CHANGE, pending.path, pending.stats);
-        }
-      });
-      if (!throttler) {
-        const pending = this.pendingChanges.get(logicalKey);
-        if (pending && !sameChangeStats(pending.stats, stats)) {
-          pending.path = sourcePath;
-          pending.stats = stats;
-          pending.replay = true;
-          // The data of a held truncate-then-write landed: publish it now.
-          if (pending.held && !isEmptyFile(stats)) pending.held.release();
+      if (current?.kind === 'change-window') {
+        current.suppressedCount += 1;
+        if (!sameChangeStats(current.stats, stats)) {
+          current.path = sourcePath;
+          current.stats = stats;
+          current.replay = true;
+          if (current.held && !isEmptyFile(stats)) current.held.release();
         }
         return;
       }
-      const pending: PendingChangeEmission = { path: sourcePath, stats, replay: false };
-      this.pendingChanges.set(logicalKey, pending);
+      this.cancelState(logicalKey);
+      const pending: Extract<PathEventState, { kind: 'change-window' }> = {
+        kind: 'change-window',
+        path: sourcePath,
+        stats,
+        replay: false,
+        suppressedCount: 0,
+        windowTimer: undefined as unknown as SchedulerTimer,
+      };
+      pending.windowTimer = this.setTimeout(() => {
+        if (this.states.get(logicalKey) !== pending) return;
+        this.states.delete(logicalKey);
+        if (pending.held) scheduler.clearTimeout(pending.held.timer);
+        pending.held = undefined;
+        if (
+          pending.suppressedCount > 0 &&
+          pending.replay &&
+          this.isLive(logicalKey, generation, pathGeneration) &&
+          !this.context.isIgnored(pending.path, pending.stats)
+        ) {
+          void this.emit(EVENTS.CHANGE, pending.path, pending.stats);
+        }
+      }, CHANGE_BURST_WINDOW);
+      this.states.set(logicalKey, pending);
       if (isEmptyFile(stats)) {
-        // Publish the newest stats seen; later writes replay as usual.
         const release = (): void => {
-          if (pending.held) this.context.scheduler.clearTimeout(pending.held.timer);
+          if (pending.held) scheduler.clearTimeout(pending.held.timer);
           pending.held = undefined;
           if (
-            this.pendingChanges.get(logicalKey) !== pending ||
-            this.context.isClosed() ||
-            !this.context.lifecycle.isActive(generation) ||
-            !this.context.isPathGenerationActive(logicalKey, pathGeneration)
+            this.states.get(logicalKey) !== pending ||
+            !this.isLive(logicalKey, generation, pathGeneration)
           ) {
             return;
           }
           pending.replay = false;
-          const heldArgs: EmitArgs = [this.presentPath(pending.path)];
-          if (pending.stats) heldArgs.push(pending.stats);
-          this.context.publish(EVENTS.CHANGE, heldArgs);
+          this.publishEntry(EVENTS.CHANGE, pending.path, pending.stats);
         };
         pending.held = { timer: this.setTimeout(release, EMPTY_FILE_HOLD), release };
         return;
@@ -261,55 +310,26 @@ export class EventPolicy {
       (event === EVENTS.ADD || event === EVENTS.ADD_DIR || event === EVENTS.CHANGE)
     ) {
       const fullPath = options.cwd ? sp.join(options.cwd, path) : path;
+      const statToken = Symbol(logicalKey);
+      this.inFlightStats.set(logicalKey, statToken);
       try {
-        stats = await stat(fullPath);
+        stats = await (options.followSymlinks ? stat : lstat)(fullPath);
       } catch (error) {
         this.context.handleError(error);
       }
+      const stillCurrent = this.inFlightStats.get(logicalKey) === statToken;
+      if (stillCurrent) this.inFlightStats.delete(logicalKey);
       if (
+        !stillCurrent ||
         !stats ||
-        !this.context.lifecycle.isActive(generation) ||
-        !this.context.isPathGenerationActive(logicalKey, pathGeneration)
+        !this.isLive(logicalKey, generation, pathGeneration) ||
+        this.context.isIgnored(sourcePath, stats)
       ) {
         return;
       }
       args.push(stats);
     }
     this.context.publish(event, args);
-  }
-
-  throttle(
-    actionType: ThrottleType,
-    path: Path,
-    timeout: number,
-    onRelease?: (suppressedCount: number) => void
-  ): Throttler | false {
-    let action = this.throttled.get(actionType);
-    if (!action) {
-      action = new Map();
-      this.throttled.set(actionType, action);
-    }
-    const key = actionType === 'readdir' ? path : logicalPathKey(path);
-    const active = action.get(key);
-    if (active) {
-      active.count += 1;
-      return false;
-    }
-
-    let timeoutObject: SchedulerTimer;
-    const clear = (invokeRelease = true): number => {
-      const item = action.get(key);
-      const count = item?.count ?? 0;
-      action.delete(key);
-      this.context.scheduler.clearTimeout(timeoutObject);
-      if (item) this.context.scheduler.clearTimeout(item.timeoutObject);
-      if (invokeRelease && onRelease) onRelease(count);
-      return count;
-    };
-    timeoutObject = this.setTimeout(clear, timeout);
-    const throttler: Throttler = { timeoutObject, clear, count: 0 };
-    action.set(key, throttler);
-    return throttler;
   }
 
   awaitWriteFinish(
@@ -322,107 +342,83 @@ export class EventPolicy {
     const awf = this.context.options.awaitWriteFinish;
     if (typeof awf !== 'object') return;
     const pollInterval = awf.pollInterval;
-    let timeoutHandler: SchedulerTimer | undefined;
-    let fullPath = path;
-    if (this.context.options.cwd && !sp.isAbsolute(path)) {
-      fullPath = sp.join(this.context.options.cwd, path);
-    }
+    const fullPath =
+      this.context.options.cwd && !sp.isAbsolute(path)
+        ? sp.join(this.context.options.cwd, path)
+        : path;
     const writeKey = logicalKey ?? logicalPathKey(fullPath);
-    if (this.pendingWrites.has(writeKey)) return;
+    const existing = this.states.get(writeKey);
+    if (existing?.kind === 'awaiting-write-finish') return;
+    if (existing) this.cancelState(writeKey);
+
     const generation = this.context.lifecycle.generation;
-    const pending: PendingWrite = {
+    const pending: Extract<PathEventState, { kind: 'awaiting-write-finish' }> = {
+      kind: 'awaiting-write-finish',
+      event,
       lastChange: this.context.scheduler.now(),
+      phase: 'scheduled',
       cancelWait: () => {
-        if (this.pendingWrites.get(writeKey) === pending) this.pendingWrites.delete(writeKey);
-        this.context.scheduler.clearTimeout(timeoutHandler);
+        if (this.states.get(writeKey) === pending) this.states.delete(writeKey);
+        this.context.scheduler.clearTimeout(pending.timer);
+        pending.timer = undefined;
         return event;
       },
     };
-    // A stat in flight when this wait is cancelled must not adopt a newer wait for the path.
     const isCurrent = () =>
-      this.context.lifecycle.isActive(generation) && this.pendingWrites.get(writeKey) === pending;
+      this.context.lifecycle.isActive(generation) && this.states.get(writeKey) === pending;
 
     const inspect = (previous?: Stats): void => {
-      const task = (async () => {
-        let current: Stats;
-        try {
-          current = await stat(fullPath);
-        } catch (error) {
-          if (!isCurrent()) return;
-          if (isMissingError(error)) {
-            this.context.remove(sp.dirname(fullPath), sp.basename(fullPath));
-            // Never leave the path suppressed if the removal did not cancel this wait.
-            if (this.pendingWrites.get(writeKey) === pending) pending.cancelWait();
-          } else {
-            this.pendingWrites.delete(writeKey);
-            awfEmit(error as Error);
+      pending.phase = 'stat-in-flight';
+      pending.timer = undefined;
+      this.context.lifecycle.track(
+        (async () => {
+          let current: Stats;
+          try {
+            current = await (this.context.options.followSymlinks ? stat : lstat)(fullPath);
+          } catch (error) {
+            if (!isCurrent()) return;
+            if (isMissingError(error)) {
+              this.context.remove(sp.dirname(fullPath), sp.basename(fullPath));
+              if (this.states.get(writeKey) === pending) pending.cancelWait();
+            } else {
+              this.states.delete(writeKey);
+              awfEmit(error as Error);
+            }
+            return;
           }
-          return;
-        }
-
-        if (!isCurrent()) return;
-        const now = this.context.scheduler.now();
-        if (previous && current.size !== previous.size) pending.lastChange = now;
-        if (now - pending.lastChange >= threshold) {
-          this.pendingWrites.delete(writeKey);
-          awfEmit(undefined, current);
-        } else {
-          timeoutHandler = this.setTimeout(() => inspect(current), pollInterval);
-        }
-      })();
-      this.context.lifecycle.track(task);
+          if (!isCurrent()) return;
+          const now = this.context.scheduler.now();
+          if (previous && current.size !== previous.size) pending.lastChange = now;
+          if (now - pending.lastChange >= threshold) {
+            this.states.delete(writeKey);
+            awfEmit(undefined, current);
+          } else {
+            pending.phase = 'scheduled';
+            pending.timer = this.setTimeout(() => inspect(current), pollInterval);
+          }
+        })()
+      );
     };
 
-    this.pendingWrites.set(writeKey, pending);
-    timeoutHandler = this.setTimeout(inspect, pollInterval);
+    this.states.set(writeKey, pending);
+    pending.timer = this.setTimeout(inspect, pollInterval);
   }
 
   cancelPath(path: Path): void {
     const logicalKey = logicalPathKey(path);
-    const pendingUnlink = this.pendingUnlinks.get(logicalKey);
-    if (pendingUnlink) {
-      this.context.scheduler.clearTimeout(pendingUnlink.timer);
-      this.pendingUnlinks.delete(logicalKey);
-    }
-    this.pendingWrites.get(logicalKey)?.cancelWait();
-    this.dropPendingChange(logicalKey);
-    this.dropHeldAdd(logicalKey);
-    (['watch', 'add', 'remove', 'change'] as const).forEach((actionType) => {
-      this.throttled.get(actionType)?.get(logicalKey)?.clear(false);
-    });
-    const readdirEntries = this.throttled.get('readdir');
-    readdirEntries?.get(logicalKey)?.clear(false);
-    readdirEntries
-      ?.get(`${logicalPathKey(sp.dirname(logicalKey))}\0${sp.basename(logicalKey)}`)
-      ?.clear(false);
+    this.inFlightStats.delete(logicalKey);
+    this.cancelState(logicalKey);
   }
 
   cancelWhere(contains: (path: string) => boolean): void {
-    const paths = new Set([
-      ...this.pendingUnlinks.keys(),
-      ...this.pendingWrites.keys(),
-      ...this.pendingChanges.keys(),
-      ...this.heldAdds.keys(),
-    ]);
-    [...paths].filter(contains).forEach((path) => this.cancelPath(path));
-    this.throttled.forEach((entries, actionType) => {
-      [...entries.keys()]
-        .filter((key) => contains(actionType === 'readdir' ? key.split('\0', 1)[0] : key))
-        .forEach((key) => entries.get(key)?.clear(false));
-    });
+    for (const path of [...this.states.keys()]) if (contains(path)) this.cancelState(path);
+    for (const path of [...this.inFlightStats.keys()])
+      if (contains(path)) this.inFlightStats.delete(path);
   }
 
   close(): void {
-    this.pendingWrites.forEach((pending) => pending.cancelWait());
-    this.pendingUnlinks.forEach(({ timer }) => this.context.scheduler.clearTimeout(timer));
-    this.pendingUnlinks.clear();
-    this.pendingChanges.forEach(({ held }) => this.context.scheduler.clearTimeout(held?.timer));
-    this.pendingChanges.clear();
-    this.heldAdds.forEach(({ timer }) => this.context.scheduler.clearTimeout(timer));
-    this.heldAdds.clear();
-    this.throttled.forEach((entries) => {
-      entries.forEach((throttler) => throttler.clear(false));
-    });
-    this.throttled.clear();
+    this.inFlightStats.clear();
+    for (const state of this.states.values()) this.clearStateTimers(state);
+    this.states.clear();
   }
 }

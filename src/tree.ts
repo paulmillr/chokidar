@@ -1,6 +1,6 @@
 import type { Stats } from 'node:fs';
 import * as sp from 'node:path';
-import type { ReaddirpOptions, ReaddirpStream } from 'readdirp';
+import type { EntryInfo, ReaddirpOptions, ReaddirpStream } from 'readdirp';
 import type { EventPolicy } from './policy.js';
 import type { Scheduler } from './runtime.js';
 import {
@@ -19,13 +19,10 @@ import {
 export type LifecycleState = 'OPEN' | 'CLOSING' | 'CLOSED';
 export type Closer = () => void | Promise<void>;
 
-/**
- * Owns every asynchronous task and backend subscription created by one public
- * watcher. It deliberately knows nothing about paths, events, or backends.
- */
+/** Owns every asynchronous task and backend subscription for one public watcher. */
 export class LifecycleScope {
   state: LifecycleState = 'OPEN';
-  generation: number = 0;
+  generation = 0;
   readonly abortController: AbortController = new AbortController();
   readonly tasks: Set<Promise<unknown>> = new Set();
   readonly closers: Map<string, Closer[]> = new Map();
@@ -69,23 +66,21 @@ export class LifecycleScope {
     this.generation += 1;
     this.abortController.abort();
     const closing: Promise<void>[] = [];
-    this.closers.forEach((closers) => {
-      closers.forEach((closer) => {
+    for (const list of this.closers.values()) {
+      for (const closer of list) {
         try {
           closing.push(Promise.resolve(closer()));
         } catch (error) {
           closing.push(Promise.reject(error));
         }
-      });
-    });
+      }
+    }
     this.closers.clear();
     return closing;
   }
 
   async drain(): Promise<void> {
-    while (this.tasks.size > 0) {
-      await Promise.allSettled([...this.tasks]);
-    }
+    while (this.tasks.size > 0) await Promise.allSettled([...this.tasks]);
   }
 
   finishClose(): void {
@@ -93,13 +88,10 @@ export class LifecycleScope {
   }
 }
 
-function IGNORE_RECONCILIATION_ERROR(): void {}
-
 export function resolveRecursiveCandidate(root: string, relativePath: string): string | undefined {
   if (sp.isAbsolute(relativePath)) return;
   const absoluteRoot = sp.resolve(root);
-  const absoluteCandidate = sp.resolve(absoluteRoot, relativePath);
-  if (!isSameOrInside(absoluteRoot, absoluteCandidate)) return;
+  if (!isSameOrInside(absoluteRoot, sp.resolve(absoluteRoot, relativePath))) return;
   return sp.join(root, relativePath);
 }
 
@@ -135,33 +127,26 @@ export class ReconciliationQueue {
     }
 
     const generation = this.lifecycle.generation;
-    const reconciliation: PendingReconciliation = {
-      promise: Promise.resolve(),
-      work,
-      replay: false,
-    };
+    const rec: PendingReconciliation = { promise: Promise.resolve(), work, replay: false };
     const previous = this.queues.get(key) ?? Promise.resolve();
     const task = previous
-      .catch(IGNORE_RECONCILIATION_ERROR)
+      .catch(() => {})
       .then(async () => {
         do {
-          const currentWork = reconciliation.work;
-          reconciliation.replay = false;
+          const currentWork = rec.work;
+          rec.replay = false;
           if (!this.lifecycle.isActive(generation)) return;
           await currentWork();
-        } while (reconciliation.replay);
+        } while (rec.replay);
       })
       .finally(() => {
         if (this.queues.get(key) === task) this.queues.delete(key);
-        if (pendingKey && this.pending.get(pendingKey) === reconciliation) {
-          this.pending.delete(pendingKey);
-        }
+        if (pendingKey && this.pending.get(pendingKey) === rec) this.pending.delete(pendingKey);
       });
     this.queues.set(key, task);
-    const tracked = this.lifecycle.track(task);
-    reconciliation.promise = tracked;
-    if (pendingKey) this.pending.set(pendingKey, reconciliation);
-    return tracked;
+    rec.promise = this.lifecycle.track(task);
+    if (pendingKey) this.pending.set(pendingKey, rec);
+    return rec.promise;
   }
 
   forgetPending(predicate: (scope: string, candidate: string) => boolean): void {
@@ -177,15 +162,15 @@ export class ReconciliationQueue {
   }
 }
 
-const CURRENT = '.';
-const PARENT = '..';
 const RECURSIVE_CREATE_BURST_WINDOW = 25;
 const RECURSIVE_WRITE_BURST_WINDOW = 10;
+const MAX_SYMLINK_TARGET_ALIASES = 4;
 
 export type ObservedPathFact = {
   size: number;
   mtimeMs: number;
   ino: number;
+  mode: number;
   kind: 'file' | 'directory' | 'symlink' | 'other';
   transition?: 'add' | 'change';
   rawEvent?: NativeTrigger['rawEvent'];
@@ -198,26 +183,24 @@ const INITIAL_OBSERVATION_FACT: ObservedPathFact = Object.freeze({
   size: 0,
   mtimeMs: 0,
   ino: 0,
+  mode: 0,
   kind: 'other',
   initialRecursive: true,
 });
 
 function statKind(stats: Stats): ObservedPathFact['kind'] {
-  return stats.isSymbolicLink()
-    ? 'symlink'
-    : stats.isDirectory()
-      ? 'directory'
-      : stats.isFile()
-        ? 'file'
-        : 'other';
+  if (stats.isSymbolicLink()) return 'symlink';
+  if (stats.isDirectory()) return 'directory';
+  return stats.isFile() ? 'file' : 'other';
 }
 
 function sameStatFact(fact: ObservedPathFact | undefined, stats: Stats): boolean {
-  const current = statIdentity(stats);
+  const cur = statIdentity(stats);
   return (
-    fact?.size === current.size &&
-    fact.mtimeMs === current.mtimeMs &&
-    fact.ino === current.ino &&
+    fact?.size === cur.size &&
+    fact.mtimeMs === cur.mtimeMs &&
+    fact.ino === cur.ino &&
+    fact.mode === cur.mode &&
     fact.kind === statKind(stats)
   );
 }
@@ -237,19 +220,18 @@ function withinWindow(
 /** A directory membership snapshot owned by one public watcher. */
 export class DirEntry {
   path: Path;
-  private readonly items: Set<Path> = new Set();
+  readonly spelled: Path;
+  private readonly items = new Set<Path>();
 
-  constructor(dir: Path) {
+  constructor(dir: Path, spelled: Path = dir) {
     this.path = dir;
+    this.spelled = spelled;
   }
 
   add(item: string): void {
-    // A filesystem root's basename is '' and its dirname is itself; listing ''
-    // would make the root its own child and unlink everything after a scan.
-    if (item !== CURRENT && item !== PARENT && item !== '') this.items.add(item);
+    if (item !== '.' && item !== '..' && item !== '') this.items.add(item);
   }
 
-  /** Returns true when removing `item` left the directory empty. */
   remove(item: string): boolean {
     return this.items.delete(item) && this.items.size === 0;
   }
@@ -268,15 +250,15 @@ export class DirEntry {
   }
 }
 
-/**
- * Per-watcher filesystem truth. Backends never mutate this object directly;
- * scanner and reconciliation stages commit observations through it.
- */
+/** Per-watcher filesystem truth. */
 export class TreeState {
   readonly watched: Map<string, DirEntry> = new Map();
   readonly observed: Map<string, ObservedPathFact> = new Map();
-  readonly symlinkPaths: Map<Path, string | boolean> = new Map();
+  readonly symlinkPaths: Map<Path, string> = new Map();
+  readonly resolvingSymlinks: Set<Path> = new Set();
   readonly recursiveRoots: Set<string> = new Set();
+  private readonly followedSymlinkTargets = new Map<string, Set<string>>();
+  private readonly followedSymlinkTargetByPath = new Map<string, string>();
   private readonly observesNative: () => boolean;
 
   constructor(observesNative: () => boolean) {
@@ -288,13 +270,12 @@ export class TreeState {
     const key = logicalPathKey(dir);
     let entry = this.watched.get(key);
     if (!entry) {
-      entry = new DirEntry(dir);
+      entry = new DirEntry(dir, directory);
       this.watched.set(key, entry);
     }
     return entry;
   }
 
-  /** Looks up a directory entry without creating one. */
   peekDirectory(directory: string): DirEntry | undefined {
     return this.watched.get(logicalPathKey(sp.resolve(directory)));
   }
@@ -307,13 +288,13 @@ export class TreeState {
     initialRecursive = false,
     retainWithoutTrigger = false
   ): void {
-    if (!this.observesNative()) return;
-    if (!trigger && !initialRecursive && !retainWithoutTrigger) return;
-    const { size, mtimeMs, ino } = statIdentity(stats);
+    if (!this.observesNative() || (!trigger && !initialRecursive && !retainWithoutTrigger)) return;
+    const { size, mtimeMs, ino, mode } = statIdentity(stats);
     this.observed.set(logicalPathKey(path), {
       size,
       mtimeMs,
       ino,
+      mode,
       kind: statKind(stats),
       transition,
       rawEvent: trigger?.rawEvent,
@@ -351,11 +332,10 @@ export class TreeState {
   clearInitialCreates(root: Path): void {
     const rootKey = logicalPathKey(root);
     for (const [path, fact] of this.observed) {
-      if (isSameOrInside(rootKey, path) && fact.initialRecursive) fact.initialRecursive = false;
+      if (fact.initialRecursive && isSameOrInside(rootKey, path)) fact.initialRecursive = false;
     }
   }
 
-  /** True when a tracked directory path now names a different directory inode. */
   replacedSinceObserved(path: Path, stats: Stats): boolean {
     const previous = this.observed.get(logicalPathKey(path));
     const { ino } = statIdentity(stats);
@@ -368,7 +348,10 @@ export class TreeState {
     );
   }
 
-  /** True when `stats` no longer matches a recorded fact of the same kind. */
+  matchesObserved(path: Path, stats: Stats): boolean {
+    return sameStatFact(this.observed.get(logicalPathKey(path)), stats);
+  }
+
   changedSinceObserved(path: Path, stats: Stats): boolean {
     const previous = this.observed.get(logicalPathKey(path));
     return (
@@ -377,36 +360,78 @@ export class TreeState {
   }
 
   isDuplicateObservation(path: Path, stats: Stats, trigger: NativeTrigger): boolean {
-    const previous = this.observed.get(logicalPathKey(path));
-    const sameFact = sameStatFact(previous, stats);
-    // Burst windows only collapse callbacks that confirm the fact already
-    // published. A different fact is a write that landed after that stat.
+    const prev = this.observed.get(logicalPathKey(path));
+    const sameFact = sameStatFact(prev, stats);
     const duplicateCreate =
       sameFact &&
-      previous?.transition === 'add' &&
-      previous?.relativePath === trigger.relativePath &&
-      previous.rawEvent === 'rename' &&
+      prev?.transition === 'add' &&
+      prev.relativePath === trigger.relativePath &&
+      prev.rawEvent === 'rename' &&
       trigger.rawEvent === 'change' &&
-      withinWindow(previous, trigger, RECURSIVE_CREATE_BURST_WINDOW);
+      withinWindow(prev, trigger, RECURSIVE_CREATE_BURST_WINDOW);
     const duplicateUnchanged =
       sameFact &&
       stats.isFile() &&
-      !previous?.initialRecursive &&
-      (previous?.transition === 'add' || trigger.relativePath === null);
+      !prev?.initialRecursive &&
+      (prev?.transition === 'add' || trigger.relativePath === null);
     const duplicateWrite =
       sameFact &&
-      previous?.transition === 'change' &&
-      previous.relativePath === trigger.relativePath &&
-      withinWindow(previous, trigger, RECURSIVE_WRITE_BURST_WINDOW) &&
-      previous.rawEvent === trigger.rawEvent;
+      prev?.transition === 'change' &&
+      prev.relativePath === trigger.relativePath &&
+      withinWindow(prev, trigger, RECURSIVE_WRITE_BURST_WINDOW) &&
+      prev.rawEvent === trigger.rawEvent;
     const duplicate = duplicateUnchanged || duplicateCreate || duplicateWrite;
     const transition = duplicateWrite
       ? undefined
       : duplicateUnchanged
-        ? previous?.transition
+        ? prev?.transition
         : 'change';
     this.recordObserved(path, stats, transition, trigger);
     return duplicate;
+  }
+
+  canFollowSymlinkTarget(targetKey: string, logicalKey: string, symlinkDepth: number): boolean {
+    if (symlinkDepth <= 0) return true;
+    const aliases = this.followedSymlinkTargets.get(targetKey);
+    if (!aliases || aliases.has(logicalKey)) return true;
+    return aliases.size < (symlinkDepth === 1 ? MAX_SYMLINK_TARGET_ALIASES : 1);
+  }
+
+  registerFollowedSymlinkTarget(targetKey: string, logicalKey: string): void {
+    this.unregisterFollowedSymlink(logicalKey);
+    let aliases = this.followedSymlinkTargets.get(targetKey);
+    if (!aliases) {
+      aliases = new Set();
+      this.followedSymlinkTargets.set(targetKey, aliases);
+    }
+    aliases.add(logicalKey);
+    this.followedSymlinkTargetByPath.set(logicalKey, targetKey);
+  }
+
+  unregisterFollowedSymlink(logicalKey: string): void {
+    const targetKey = this.followedSymlinkTargetByPath.get(logicalKey);
+    if (targetKey === undefined) return;
+    this.followedSymlinkTargetByPath.delete(logicalKey);
+    const aliases = this.followedSymlinkTargets.get(targetKey);
+    if (aliases) {
+      aliases.delete(logicalKey);
+      if (aliases.size === 0) this.followedSymlinkTargets.delete(targetKey);
+    }
+  }
+
+  deleteSymlink(logicalKey: string): void {
+    this.symlinkPaths.delete(logicalKey);
+    this.resolvingSymlinks.delete(logicalKey);
+    this.unregisterFollowedSymlink(logicalKey);
+  }
+
+  deleteSymlinksWhere(predicate: (logicalKey: string) => boolean): void {
+    for (const key of this.symlinkPaths.keys()) if (predicate(key)) this.symlinkPaths.delete(key);
+    for (const key of this.resolvingSymlinks)
+      if (predicate(key)) this.resolvingSymlinks.delete(key);
+    for (const key of [...this.followedSymlinkTargetByPath.keys()]) {
+      if (predicate(key)) this.unregisterFollowedSymlink(key);
+    }
   }
 
   dispose(): void {
@@ -414,16 +439,18 @@ export class TreeState {
     this.watched.clear();
     this.observed.clear();
     this.symlinkPaths.clear();
+    this.resolvingSymlinks.clear();
+    this.followedSymlinkTargets.clear();
+    this.followedSymlinkTargetByPath.clear();
     this.recursiveRoots.clear();
   }
 }
 
 export type PathCloser = () => void | Promise<void>;
+export type ScanStreamOptions = Partial<ReaddirpOptions> & {
+  preFilter?: (entry: EntryInfo) => boolean;
+};
 
-/**
- * The private port used by filesystem orchestration. It prevents a backend or
- * scanner from depending on EventEmitter or the public FSWatcher API.
- */
 export interface WatcherContext {
   readonly closed: boolean;
   readonly options: FSWInstanceOptions;
@@ -440,10 +467,12 @@ export interface WatcherContext {
   emitEvent(event: EventName, path: Path, stats?: Stats): Promise<void>;
   createHelper(path: Path): WatchHelper;
   handleError(error: unknown): void;
+  hasStatIgnored(): boolean;
   isIgnored(path: Path, stats?: Stats): boolean;
   isPathGenerationActive(path: Path, generation: number): boolean;
+  isRoot(path: Path): boolean;
   isUnwatched(path: Path): boolean;
-  createScanStream(root: Path, options?: Partial<ReaddirpOptions>): ReaddirpStream | undefined;
+  createScanStream(root: Path, options?: ScanStreamOptions): ReaddirpStream | undefined;
   removePath(directory: string, item: string, isDirectory?: boolean): void;
   rewatchMissingPath(path: Path): void;
 }

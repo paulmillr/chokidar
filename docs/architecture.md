@@ -54,7 +54,8 @@ test seam and is not packaged.
 - **Logical key** — `logicalPathKey(path)`: `path.resolve` with forward slashes, keeping the
   user's symlink spelling. Keys the tree, policy, closers, barriers, and queue.
 - **Backend resource key** — lexical `path.resolve`. Exact matches share one OS handle; nested
-  roots and symlink aliases do not. Poll resources are additionally keyed by `Scheduler`.
+  roots and symlink aliases do not. Poll resources are additionally keyed by `Scheduler` and
+  `followSymlinks`.
 - **Presentation path** — produced only at emit time (Windows normalization, optional `cwd`
   relativization). Never a map key.
 
@@ -80,10 +81,12 @@ never on replay.
 **Native per-directory.** One `fs.watch` per exact directory key. Files never own handles: a file
 inside a watched directory is a filtered child of that directory's subscription, an explicitly
 watched file subscribes to its parent and filters its basename, and a followed file symlink
-subscribes to the target's parent and projects the candidate back to the logical link. A runtime
-handle error retires the shared handle and notifies every subscriber, including any that attached
-while the error was being classified; each re-subscribes (at most 3 times without an intervening
-event) and reconciles its path with a nameless invalidation.
+subscribes to the target's parent and projects the candidate back to the logical link. A directly
+watched directory symlink also subscribes to the link's own parent, filtered to the link's name,
+because the directory handle follows the link and cannot report a retarget. A runtime handle error detaches and retires the shared handle (`ACTIVE` -> `RETIRING` -> `CLOSED`)
+before async error classification so incoming subscribers open a fresh handle while existing
+subscribers are notified; each re-subscribes (at most 3 times without an intervening event) and
+reconciles its path with a nameless invalidation.
 
 **Native recursive.** `fs.watch(root, {recursive: true})` is a subscription topology, not a second
 transition engine. Only `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` latches "unsupported" process-wide,
@@ -94,8 +97,8 @@ falls back once that phase ends. A nameless recursive invalidation (for example 
 `ReadDirectoryChangesW` buffer overflow) rescans the whole tree: additions, confirmed removals, and
 files whose recorded stat fact changed.
 
-**Owned polling.** Polling never uses `fs.watchFile`: each watched path is a Chokidar-owned `stat`
-loop, shared per `(resource key, Scheduler)` at the fastest subscriber interval. A changed
+**Owned polling.** Each polling loop uses `stat` when following symlinks and `lstat` otherwise.
+Subscribers sharing a resource use the fastest requested interval. A changed
 directory is rechecked once 1000 ms later because some filesystems bump directory mtime before
 contents settle. Detection semantics are documented in `README.md`.
 
@@ -125,11 +128,11 @@ deliver callbacks from ignored subtrees.
 
 Missing paths: a missing descendant climbs to the outermost missing ancestor so intermediate
 `unlinkDir` events are retained; a missing root climbs to its nearest existing parent and watches
-that parent for the basename to reappear. The same wait re-arms whenever a requested root
-disappears and climbs again if the watched parent itself disappears; its closer is keyed by the
-awaited path, not the parent. A new wait checks once for a target that appeared before it was
-subscribed. Exact subscriptions (an awaited basename, an explicitly watched file) reconcile only
-their own candidate and never rescan siblings.
+that parent for the basename to reappear, stepping down as intermediate ancestors appear. The same
+wait re-arms whenever a requested root disappears and climbs again if the watched parent itself
+disappears; its closer is keyed by the requested root path, not the climbed parent. A new wait
+checks once for a target that appeared before it was subscribed. Exact subscriptions (an awaited
+basename, an explicitly watched file) reconcile only their own candidate and never rescan siblings.
 
 A rescan removes a tracked entry missing from its listing only after `lstat` confirms it is gone:
 another queue may have added it after the listing, and readdirp reports unreadable entries as
@@ -164,16 +167,20 @@ closed/path-generation check -> Windows/cwd presentation -> pending write bump
   and a callback can stat in between (always on Windows with Node 22/24).
 - `removePath` is idempotent: it emits only for a tracked item, so concurrent removal paths cannot
   double-emit, while a path recreated in between is truthfully removed again.
-- `alwaysStat` fills missing stats; a stat failure suppresses that event and reports the error.
-- The `readdir`/`watch`/`add`/`remove` throttle types are legacy: queue coalescing replaced them.
+- Each path holds at most one active policy state (`held-add`, `pending-unlink`,
+  `awaiting-write-finish`, or `change-window`); transitioning supersedes and clears prior timers.
+- `alwaysStat` fills missing stats; a stat failure or concurrent removal suppresses that event
+  and reports errors.
 
 ## Ignores, depth, and symlinks
 
 Ignore order: editor temp files (only when `atomic`) -> user matchers -> unwatch matchers. User
-path matchers are normalized against `cwd` and, on non-Windows, also matched against a cached
-realpath projection so `/var` and `/private/var` agree on macOS. Stats-aware matcher functions are
-called twice: without stats, then with. An unwatched path stays ignored until re-`add()`ed. Depth
-is counted in segments from the logical root.
+path matchers are normalized against `cwd` and also matched against canonical real paths.
+Directory resolutions and matcher aliases are shared only within a synchronous batch of entries.
+An external symlink can change either path without notifying the watcher. Delayed file events
+recheck the original path before publication. Stats-aware
+matcher functions are called twice: without stats, then with. An unwatched path stays ignored until
+re-`add()`ed. Depth is counted in segments from the logical root.
 
 Symlinks start with `lstat`. With `followSymlinks: false` the link is a leaf and retargeting emits
 `change`. With following on, the logical spelling is kept while a realpath ancestry set breaks

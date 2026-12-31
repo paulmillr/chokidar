@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import type { ReaddirpOptions, ReaddirpStream } from 'readdirp';
+import type { ReaddirpStream } from 'readdirp';
 import type { NativeWatchFactory, RecursiveWatchFactory } from './backend.js';
 import {
   failNativeWatch,
@@ -9,7 +9,7 @@ import {
   setRecursiveWatchFactoryForTests,
 } from './backend.js';
 import type { FSWatcher } from './index.js';
-import type { EventPolicy } from './policy.js';
+import type { EventPolicy, PathEventState, PendingChangeEmission, PendingWrite } from './policy.js';
 import type { ObservationEngine } from './reconcile.js';
 import type {
   EventName,
@@ -17,11 +17,10 @@ import type {
   NativeTrigger,
   Path,
   Scheduler,
-  Throttler,
-  ThrottleType,
   WatchHandlers,
+  WatchHelper,
 } from './runtime.js';
-import { logicalPathKey, type WatchHelper } from './runtime.js';
+import { logicalPathKey } from './runtime.js';
 import type {
   Closer,
   DirEntry,
@@ -29,6 +28,7 @@ import type {
   LifecycleState,
   ObservedPathFact,
   ReconciliationQueue,
+  ScanStreamOptions,
   TreeState,
 } from './tree.js';
 
@@ -47,10 +47,10 @@ export type WatcherInternals = {
   reconciliation: ReconciliationQueue;
   pendingReconciliations: ReconciliationQueue['pending'];
   events: EventPolicy;
-  pendingWrites: EventPolicy['pendingWrites'];
-  pendingUnlinks: EventPolicy['pendingUnlinks'];
-  pendingChangeEmissions: EventPolicy['pendingChanges'];
-  throttled: Map<ThrottleType, Map<string, Throttler>>;
+  eventStates: EventPolicy['states'];
+  pendingWrites: Map<string, PendingWrite>;
+  pendingUnlinks: Map<string, Extract<PathEventState, { kind: 'pending-unlink' }>>;
+  pendingChangeEmissions: Map<string, PendingChangeEmission>;
   handler: ObservationEngine;
   scheduler: Scheduler;
   streams: Set<ReaddirpStream>;
@@ -70,7 +70,7 @@ export type WatcherInternals = {
   ): void;
   addPathCloser(path: Path, closer: () => void | Promise<void>): void;
   removePath(directory: string, item: string, isDirectory?: boolean): void;
-  createScanStream(root: Path, options?: Partial<ReaddirpOptions>): ReaddirpStream | undefined;
+  createScanStream(root: Path, options?: ScanStreamOptions): ReaddirpStream | undefined;
   walkMissingRoot(path: string): Promise<number>;
   recordObserved(
     path: Path,
@@ -80,12 +80,6 @@ export type WatcherInternals = {
     initialRecursive?: boolean
   ): void;
   directoryEntry(directory: string): DirEntry;
-  throttle(
-    actionType: ThrottleType,
-    path: Path,
-    timeout: number,
-    onRelease?: (suppressedCount: number) => void
-  ): Throttler | false;
   trackTask(task: Promise<unknown>): Promise<unknown>;
   enqueueReconciliation(
     scope: Path,
@@ -95,35 +89,38 @@ export type WatcherInternals = {
   isDuplicateObservation(path: Path, stats: Stats, trigger: NativeTrigger): boolean;
 };
 
-/** Process-global backend fault injection, kept outside the packaged API. */
-// libuv 1.49 (Node 22.12.0) made fs.watch report removal of the watched
-// directory on macOS (fsevents) and Windows (posix delete semantics).
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
 export const nativeReportsWatchedDirRemoval: boolean =
   nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 12);
 
-export const backendTesting = {
-  nativeResourceCount(): number {
-    return nativeResourceCountForTests();
-  },
-  setNativeWatchFactory(factory?: NativeWatchFactory): void {
-    setNativeWatchFactoryForTests(factory);
-  },
-  setRecursiveWatchFactory(factory?: RecursiveWatchFactory): void {
-    setRecursiveWatchFactoryForTests(factory);
-  },
-  failRecursiveWatch(path: string, error: unknown): boolean {
-    return failRecursiveWatch(path, error);
-  },
-  failNativeWatch(path: string, error: Error & { code: string }): Promise<boolean> {
-    return failNativeWatch(path, error);
-  },
+export const backendTesting: {
+  nativeResourceCount: () => number;
+  setNativeWatchFactory: (factory?: NativeWatchFactory) => void;
+  setRecursiveWatchFactory: (factory?: RecursiveWatchFactory) => void;
+  failRecursiveWatch: (path: string, error: unknown) => boolean;
+  failNativeWatch: (path: string, error: Error & { code: string }) => Promise<boolean>;
+} = {
+  nativeResourceCount: nativeResourceCountForTests,
+  setNativeWatchFactory: setNativeWatchFactoryForTests,
+  setRecursiveWatchFactory: setRecursiveWatchFactoryForTests,
+  failRecursiveWatch,
+  failNativeWatch,
 };
+
+function filterStates<K extends PathEventState['kind']>(
+  states: Map<string, PathEventState>,
+  kind: K
+): Map<string, Extract<PathEventState, { kind: K }>> {
+  const map = new Map<string, Extract<PathEventState, { kind: K }>>();
+  for (const [key, state] of states) {
+    if (state.kind === kind) map.set(key, state as Extract<PathEventState, { kind: K }>);
+  }
+  return map;
+}
 
 /** Deliberately unpackaged test seam for race injection and state assertions. */
 export function inspectWatcher(watcher: FSWatcher): WatcherInternals {
-  const internal = watcher;
-  const { lifecycle, tree, reconciliation, events } = internal;
+  const { lifecycle, tree, reconciliation, events, handler, scheduler, streams } = watcher;
   return {
     lifecycle,
     state: lifecycle.state,
@@ -139,77 +136,57 @@ export function inspectWatcher(watcher: FSWatcher): WatcherInternals {
     reconciliation,
     pendingReconciliations: reconciliation.pending,
     events,
-    pendingWrites: events.pendingWrites,
-    pendingUnlinks: events.pendingUnlinks,
-    pendingChangeEmissions: events.pendingChanges,
-    throttled: events.throttled,
-    handler: internal.handler,
-    scheduler: internal.scheduler,
-    streams: internal.streams,
-    emitRaw: (...args) => internal.emitRaw(...args),
-    get readyEmitted(): boolean {
-      return internal.readyEmitted;
+    eventStates: events.states,
+    get pendingWrites() {
+      return filterStates(events.states, 'awaiting-write-finish');
+    },
+    get pendingUnlinks() {
+      return filterStates(events.states, 'pending-unlink');
+    },
+    get pendingChangeEmissions() {
+      return filterStates(events.states, 'change-window');
+    },
+    handler,
+    scheduler,
+    streams,
+    emitRaw: (...args) => watcher.emitRaw(...args),
+    get readyEmitted() {
+      return watcher.readyEmitted;
     },
     set readyEmitted(value: boolean) {
-      internal.readyEmitted = value;
+      watcher.readyEmitted = value;
     },
-    drainTasks: (): Promise<void> => lifecycle.drain(),
-    createHelper: (path: Path): WatchHelper => internal.createHelper(path),
-    emitEvent: (event: EventName, path: Path, stats?: Stats): Promise<void> =>
-      internal.emitEvent(event, path, stats),
+    drainTasks: () => lifecycle.drain(),
+    createHelper: (path) => watcher.createHelper(path),
+    emitEvent: (event, path, stats) => watcher.emitEvent(event, path, stats),
     logicalKey: logicalPathKey,
-    isIgnored: (path: Path, stats?: Stats): boolean => internal.isIgnored(path, stats),
-    awaitWriteFinish: (
-      path: Path,
-      threshold: number,
-      event: EventName,
-      emit: (err?: Error, stat?: Stats) => void,
-      logicalKey?: LogicalPathKey
-    ): void => events.awaitWriteFinish(path, threshold, event, emit, logicalKey),
-    addPathCloser: (path: Path, closer: () => void | Promise<void>): void =>
-      internal.addPathCloser(path, closer),
-    removePath: (directory: string, item: string, isDirectory?: boolean): void =>
-      internal.removePath(directory, item, isDirectory),
-    createScanStream: (
-      root: Path,
-      options?: Partial<ReaddirpOptions>
-    ): ReaddirpStream | undefined => internal.createScanStream(root, options),
-    walkMissingRoot: async (path: string): Promise<number> => {
-      const host = internal.handler;
-      const original = host.addPathOnce;
+    isIgnored: (path, stats) => watcher.isIgnored(path, stats),
+    awaitWriteFinish: (path, threshold, event, emit, key) =>
+      events.awaitWriteFinish(path, threshold, event, emit, key),
+    addPathCloser: (path, closer) => watcher.addPathCloser(path, closer),
+    removePath: (directory, item, isDirectory) => watcher.removePath(directory, item, isDirectory),
+    createScanStream: (root, options) => watcher.createScanStream(root, options),
+    walkMissingRoot: async (path: string) => {
+      const original = handler.addPathOnce;
       let calls = 0;
-      host.addPathOnce = async () => {
+      handler.addPathOnce = async () => {
         calls += 1;
         return 'watch-parent';
       };
       try {
-        await internal.handler.addRoot(path, true, internal.capturePathGeneration());
+        await handler.addRoot(path, true, watcher.capturePathGeneration());
         return calls;
       } finally {
-        host.addPathOnce = original;
+        handler.addPathOnce = original;
       }
     },
-    recordObserved: (
-      path: Path,
-      stats: Stats,
-      transition?: ObservedPathFact['transition'],
-      trigger?: NativeTrigger,
-      initialRecursive?: boolean
-    ): void => tree.recordObserved(path, stats, transition, trigger, initialRecursive),
-    directoryEntry: (directory: string): DirEntry => tree.getDirectory(directory),
-    throttle: (
-      actionType: ThrottleType,
-      path: Path,
-      timeout: number,
-      onRelease?: (suppressedCount: number) => void
-    ): Throttler | false => events.throttle(actionType, path, timeout, onRelease),
-    trackTask: (task: Promise<unknown>): Promise<unknown> => lifecycle.track(task),
-    enqueueReconciliation: (
-      scope: Path,
-      work: () => Promise<void>,
-      coalescePath: Path | false = scope
-    ): Promise<void> => reconciliation.enqueue(scope, work, coalescePath),
-    isDuplicateObservation: (path: Path, stats: Stats, trigger: NativeTrigger): boolean =>
+    recordObserved: (path, stats, transition, trigger, initialRecursive) =>
+      tree.recordObserved(path, stats, transition, trigger, initialRecursive),
+    directoryEntry: (directory) => tree.getDirectory(directory),
+    trackTask: (task) => lifecycle.track(task),
+    enqueueReconciliation: (scope, work, coalescePath = scope) =>
+      reconciliation.enqueue(scope, work, coalescePath),
+    isDuplicateObservation: (path, stats, trigger) =>
       tree.isDuplicateObservation(path, stats, trigger),
   };
 }
