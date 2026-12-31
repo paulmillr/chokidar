@@ -16,7 +16,6 @@ import {
   type BackendTrigger,
   errorCode,
   EVENTS,
-  type FSWInstanceOptions,
   isMacos,
   isMissingError,
   isStrictlyInside,
@@ -29,7 +28,12 @@ import {
   type StatIdentity,
   statIdentity,
 } from './runtime.js';
-import { type DirEntry, resolveRecursiveCandidate, type WatcherContext } from './tree.js';
+import {
+  type DirEntry,
+  type PathCloser,
+  resolveRecursiveCandidate,
+  type WatcherContext,
+} from './tree.js';
 
 const EV = EVENTS;
 const RECURSIVE_TRIGGER_BUFFER_LIMIT = 1024;
@@ -37,80 +41,84 @@ const MAX_INITIAL_OVERFLOW_RESCANS = 4;
 const MAX_ROOT_RETRIES = 16;
 const MAX_NATIVE_RESUBSCRIBES = 3;
 const FALLBACK_SUBSCRIBE_CONCURRENCY = 16;
+
 type AddPathOutcome = 'complete' | 'watch-parent' | 'retry-root';
 type MappedFileSnapshot = Stats | false;
-type DirectoryWatchOutcome = (() => void | Promise<void>) | 'retry-root' | undefined;
-/** Reconcile exactly one candidate path; its siblings are never scanned. */
+type DirectoryWatchOutcome = PathCloser | 'retry-root' | undefined;
 type ExactCandidate = { onRootMissing?: () => void };
 const EXACT_CANDIDATE: ExactCandidate = Object.freeze({});
 
-type NativeRetryState =
-  | { phase: 'active'; subscription: BackendSubscription; resubscribes: number }
-  | { phase: 'detached' }
-  | { phase: 'closed' };
+const sameName = (a: string, b: string): boolean =>
+  isWindows ? a.toLowerCase() === b.toLowerCase() : a === b;
 
-/**
- * Owns retry-on-failure and teardown for a native backend subscription.
- * Transitions explicitly between `active`, `detached` (retries exhausted),
- * and `closed`.
- */
+function composeClosers(...closers: Array<PathCloser | undefined>): PathCloser | undefined {
+  const list = closers.filter((c): c is PathCloser => c !== undefined);
+  if (list.length === 0) return;
+  if (list.length === 1) return list[0];
+  return async () => {
+    await Promise.allSettled(list.map((c) => c()));
+  };
+}
+
+async function statFollowed(path: string, follow: boolean): Promise<Stats> {
+  const s = await lstat(path);
+  return s.isSymbolicLink() && follow ? stat(path) : s;
+}
+
 class NativeRetryController {
-  private state: NativeRetryState = { phase: 'detached' };
+  private subscription?: BackendSubscription;
+  private resubscribes = 0;
+  private closed = false;
 
   get active(): boolean {
-    return this.state.phase !== 'closed';
+    return !this.closed;
   }
-
   get hasSubscription(): boolean {
-    return this.state.phase === 'active';
+    return !this.closed && this.subscription !== undefined;
   }
-
   start(open: () => BackendSubscription | undefined): boolean {
-    const subscription = open();
-    if (!subscription) return false;
-    this.state = { phase: 'active', subscription, resubscribes: 0 };
-    return true;
+    this.subscription = open();
+    this.resubscribes = 0;
+    return this.subscription !== undefined;
   }
-
   onEvent(): void {
-    if (this.state.phase === 'active') this.state.resubscribes = 0;
+    this.resubscribes = 0;
   }
-
-  /**
-   * Handles a retired backend handle. Returns true when the subscription was
-   * live and the caller should publish a recovery invalidation.
-   */
   onFailure(open: () => BackendSubscription | undefined, isActive: () => boolean): boolean {
-    if (this.state.phase !== 'active') return false;
-    if (!isActive()) {
-      this.state = { phase: 'detached' };
-      return false;
-    }
-    if (this.state.resubscribes < MAX_NATIVE_RESUBSCRIBES) {
-      const nextCount = this.state.resubscribes + 1;
-      const replacement = open();
-      this.state = replacement
-        ? { phase: 'active', subscription: replacement, resubscribes: nextCount }
-        : { phase: 'detached' };
-    } else {
-      this.state = { phase: 'detached' };
+    if (this.closed || !this.subscription) return false;
+    this.subscription = undefined;
+    if (!isActive()) return false;
+    if (this.resubscribes < MAX_NATIVE_RESUBSCRIBES) {
+      this.resubscribes += 1;
+      this.subscription = open();
     }
     return true;
   }
-
   close(): void | Promise<void> {
-    if (this.state.phase === 'closed') return;
-    const subscription = this.state.phase === 'active' ? this.state.subscription : undefined;
-    this.state = { phase: 'closed' };
-    return subscription?.close();
+    if (this.closed) return;
+    this.closed = true;
+    const sub = this.subscription;
+    this.subscription = undefined;
+    return sub?.close();
   }
 }
 
-type MappedFileMode =
-  | { kind: 'dual-active'; exact: BackendSubscription }
-  | { kind: 'exact-fired-awaiting-dir-echo'; snapshot?: MappedFileSnapshot }
-  | { kind: 'directory-only' }
-  | { kind: 'closed' };
+class ReplayBuffer<T> {
+  readonly entries: T[] = [];
+  overflow?: T;
+  private readonly limit: number;
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+  push(value: T): void {
+    if (this.entries.length < this.limit && this.overflow === undefined) this.entries.push(value);
+    else this.overflow = value;
+  }
+  clear(): void {
+    this.entries.length = 0;
+    this.overflow = undefined;
+  }
+}
 
 type DirectoryInitPhase = 'scanning' | 'replaying' | 'live' | 'recovering' | 'closed';
 type ReplayOutcome<T> =
@@ -118,40 +126,24 @@ type ReplayOutcome<T> =
   | { kind: 'deferred-overflow'; overflow: T }
   | { kind: 'inactive' };
 
-/**
- * Shared subscribe -> scan -> replay (with overflow rescan) -> live/recovering
- * lifecycle used by both per-directory and recursive directory watchers.
- */
 class DirectoryInitSession<T> {
   phase: DirectoryInitPhase = 'scanning';
-  readonly buffer = new ReplayBuffer<T>(RECURSIVE_TRIGGER_BUFFER_LIMIT);
-  private pendingFailure?: { error: unknown };
+  readonly buffer: ReplayBuffer<T> = new ReplayBuffer<T>(RECURSIVE_TRIGGER_BUFFER_LIMIT);
+  deferredFailure?: { error: unknown };
 
   get acceptsTrigger(): boolean {
     return this.phase !== 'recovering' && this.phase !== 'closed';
   }
-
   get isInitializing(): boolean {
     return this.phase === 'scanning' || this.phase === 'replaying';
   }
-
-  get deferredFailure(): { error: unknown } | undefined {
-    return this.pendingFailure;
-  }
-
-  /**
-   * Transitions to `recovering`. Returns `'immediate'` when already live
-   * (caller enqueues fallback now) or `'deferred'` when still initializing
-   * (caller runs fallback once scan/replay unwinds).
-   */
   beginRecovery(error: unknown): 'immediate' | 'deferred' | undefined {
     if (!this.acceptsTrigger) return;
     const wasLive = this.phase === 'live';
     this.phase = 'recovering';
-    this.pendingFailure = { error };
+    this.deferredFailure = { error };
     return wasLive ? 'immediate' : 'deferred';
   }
-
   async replayAndGoLive(
     isActive: () => boolean,
     onOverflow: (overflow: T) => Promise<void>,
@@ -176,8 +168,7 @@ class DirectoryInitSession<T> {
           continue;
         }
         if (index >= this.buffer.entries.length) break;
-        const entry = this.buffer.entries[index++];
-        await onEntry(entry);
+        await onEntry(this.buffer.entries[index++]);
       }
       if (this.phase === 'replaying' && isActive()) {
         this.phase = 'live';
@@ -190,7 +181,6 @@ class DirectoryInitSession<T> {
       this.buffer.clear();
     }
   }
-
   close(): boolean {
     if (this.phase === 'closed') return false;
     this.phase = 'closed';
@@ -199,7 +189,6 @@ class DirectoryInitSession<T> {
   }
 }
 
-/** An invalidation with no name: reconcile the whole subscribed path. */
 function recoveryTrigger(resource: string): NativeTrigger {
   return {
     kind: 'native',
@@ -220,8 +209,6 @@ async function isReadable(path: string): Promise<boolean> {
   }
 }
 
-// A link can become a regular entry between lstat and readlink. Confirm that
-// transition once, without retrying indefinitely or swallowing other errors.
 async function readLinkOrReplacement(path: string): Promise<string | Stats> {
   try {
     return await readlink(path);
@@ -233,12 +220,7 @@ async function readLinkOrReplacement(path: string): Promise<string | Stats> {
   }
 }
 
-/**
- * Compact per-directory file identity snapshot used only while initializing.
- * Initial scans append raw fields into a Float64Array (zero per-file objects or
- * Map hashing, independent of listener-visible Stats); only an overflow rescan
- * materializes a Map for lookup and pruning.
- */
+/** Compact per-directory file identity snapshot used only while initializing. */
 export class ListedFileSnapshots {
   private mode: 'empty' | 'compact' | 'map' = 'empty';
   private names: string[] = [];
@@ -247,7 +229,6 @@ export class ListedFileSnapshots {
   private map?: Map<string, StatIdentity>;
 
   hasListing(): boolean {
-    // Once materialized, the map stays authoritative even if pruning empties it.
     return this.mode !== 'empty';
   }
 
@@ -257,39 +238,34 @@ export class ListedFileSnapshots {
       this.map!.set(item, { size, mtimeMs, ino, mode });
       return;
     }
-    const index = this.count;
-    const offset = index * 4;
+    const offset = this.count * 4;
     let values = this.values;
-    if (!values) {
-      values = new Float64Array(64);
-      this.values = values;
-    } else if (offset >= values.length) {
+    if (!values) values = this.values = new Float64Array(64);
+    else if (offset >= values.length) {
       const next = new Float64Array(values.length * 2);
       next.set(values);
-      values = next;
-      this.values = values;
+      values = this.values = next;
     }
     this.names.push(item);
     values[offset] = size;
     values[offset + 1] = mtimeMs;
     values[offset + 2] = ino;
     values[offset + 3] = mode;
-    this.count = index + 1;
+    this.count += 1;
     this.mode = 'compact';
   }
 
   prepareRescan(): void {
     if (this.mode === 'map') return;
     const map = new Map<string, StatIdentity>();
-    const values = this.values;
-    if (values) {
-      for (let index = 0; index < this.count; index++) {
-        const offset = index * 4;
-        map.set(this.names[index], {
-          size: values[offset],
-          mtimeMs: values[offset + 1],
-          ino: values[offset + 2],
-          mode: values[offset + 3],
+    if (this.values) {
+      for (let i = 0; i < this.count; i++) {
+        const off = i * 4;
+        map.set(this.names[i], {
+          size: this.values[off],
+          mtimeMs: this.values[off + 1],
+          ino: this.values[off + 2],
+          mode: this.values[off + 3],
         });
       }
     }
@@ -308,9 +284,8 @@ export class ListedFileSnapshots {
     mode: number
   ): StatIdentity | undefined {
     if (this.mode !== 'map') this.prepareRescan();
-    const map = this.map!;
-    const before = map.get(item);
-    map.set(item, { size, mtimeMs, ino, mode });
+    const before = this.map!.get(item);
+    this.map!.set(item, { size, mtimeMs, ino, mode });
     return before;
   }
 
@@ -320,10 +295,7 @@ export class ListedFileSnapshots {
 
   prune(current: Set<string>): void {
     if (this.mode !== 'map') return;
-    const map = this.map!;
-    for (const item of map.keys()) {
-      if (!current.has(item)) map.delete(item);
-    }
+    for (const item of this.map!.keys()) if (!current.has(item)) this.map!.delete(item);
   }
 
   keys(): IterableIterator<string> {
@@ -351,29 +323,9 @@ function sameMappedFileSnapshot(left: MappedFileSnapshot, right: MappedFileSnaps
   );
 }
 
-class ReplayBuffer<T> {
-  readonly entries: T[] = [];
-  overflow?: T;
-  readonly limit: number;
-  constructor(limit: number) {
-    this.limit = limit;
-  }
-  get overflowed(): boolean {
-    return this.overflow !== undefined;
-  }
-  push(value: T): void {
-    if (this.entries.length < this.limit && !this.overflowed) this.entries.push(value);
-    else this.overflow = value;
-  }
-  clear(): void {
-    this.entries.length = 0;
-    this.overflow = undefined;
-  }
-}
-
 type ScanOutcome = { complete: boolean; error?: unknown; failures: unknown[] };
-/** Collects what a recursive rescan saw so absent tracked entries can be removed. */
 type RecursiveRescan = { seen: Set<string>; directories: string[]; complete: boolean };
+
 function consumeDirectoryStream(
   stream: ReaddirpStream,
   onEntry: (entry: EntryInfo) => void | Promise<void>
@@ -387,18 +339,16 @@ function consumeDirectoryStream(
     } catch (error) {
       result = Promise.reject(error);
     }
-    if (!result) return;
-    tasks.push(Promise.resolve(result));
+    if (result) tasks.push(Promise.resolve(result));
   });
   return new Promise<{ complete: boolean; error?: unknown }>((resolve) => {
     stream.once('end', () => resolve({ complete: true }));
     stream.once('close', () => resolve({ complete: false }));
     stream.once(EV.ERROR, (error) => resolve({ complete: false, error }));
   }).then(async ({ complete, error }) => {
-    const settled = await Promise.allSettled(tasks);
-    const failures = settled
-      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-      .map((result) => result.reason);
+    const failures = (await Promise.allSettled(tasks))
+      .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      .map((r) => r.reason);
     return { complete: complete && failures.length === 0, error, failures };
   });
 }
@@ -408,25 +358,19 @@ const binaryExtensions = new Set(
     ' '
   )
 );
-function isBinaryPath(filePath: string) {
-  return binaryExtensions.has(sp.extname(filePath).slice(1).toLowerCase());
-}
+const isBinaryPath = (filePath: string) =>
+  binaryExtensions.has(sp.extname(filePath).slice(1).toLowerCase());
 
 /** The only scanner, subscriber, and filesystem transition engine. */
 export class ObservationEngine {
   fsw: WatcherContext;
   reportError: (error: unknown) => void;
+
   constructor(fsW: WatcherContext) {
     this.fsw = fsW;
     this.reportError = (error) => fsW.handleError(error);
   }
 
-  /**
-   * Watch a path with the owned polling scheduler or fs.watch.
-   * @param path to file or dir
-   * @param listener on fs change
-   * @returns closer for the watcher instance
-   */
   subscribePath(
     path: string,
     listener: (
@@ -437,51 +381,43 @@ export class ObservationEngine {
     initialStats?: Stats,
     mapRelative = false,
     queueScope: string = path
-  ): (() => void | Promise<void>) | undefined {
+  ): PathCloser | undefined {
     const opts = this.fsw.options;
-    const basename = sp.basename(path);
     const absolutePath = sp.resolve(path);
-    const options: Partial<FSWInstanceOptions> = {
-      persistent: opts.persistent,
-    };
     const generation = this.fsw.lifecycle.generation;
+    const enqueue = (isActive: () => boolean) => (trigger: BackendTrigger) => {
+      void this.reconcileBackendTrigger(
+        path,
+        mapRelative,
+        trigger,
+        (candidate) => {
+          if (!isActive()) return;
+          const stats =
+            trigger.kind === 'poll' && !isMissingObservation(trigger.current)
+              ? trigger.current
+              : undefined;
+          return listener(candidate, stats, trigger);
+        },
+        isActive,
+        true,
+        queueScope
+      );
+    };
+
     if (opts.backendCapabilities.polling) {
       let active = true;
       const isActive = () => active && this.fsw.lifecycle.isActive(generation);
-      const publish = (trigger: BackendTrigger): void => {
-        void this.reconcileBackendTrigger(
-          path,
-          mapRelative,
-          trigger,
-          (candidate) => {
-            if (!isActive()) return;
-            return listener(
-              candidate,
-              trigger.kind === 'poll' && !isMissingObservation(trigger.current)
-                ? trigger.current
-                : undefined,
-              trigger
-            );
-          },
-          isActive,
-          true,
-          queueScope
-        );
-      };
-      const enableBin = opts.pollingInterval !== opts.pollingBinaryInterval;
-      const pollingInterval =
-        enableBin && isBinaryPath(basename) ? opts.pollingBinaryInterval : opts.pollingInterval;
+      const interval =
+        opts.pollingInterval !== opts.pollingBinaryInterval && isBinaryPath(sp.basename(path))
+          ? opts.pollingBinaryInterval
+          : opts.pollingInterval;
       const subscription = setPollingListener(
         path,
         absolutePath,
-        {
-          interval: pollingInterval,
-          persistent: opts.persistent,
-          followSymlinks: opts.followSymlinks,
-        },
+        { interval, persistent: opts.persistent, followSymlinks: opts.followSymlinks },
         this.fsw.scheduler,
         {
-          publish,
+          publish: enqueue(isActive),
           errHandler: this.reportError,
           rawEmitter: (...args) => this.fsw.emitRaw(...args),
         },
@@ -498,25 +434,12 @@ export class ObservationEngine {
 
     const controller = new NativeRetryController();
     const isActive = () => controller.active && this.fsw.lifecycle.isActive(generation);
-    const publish = (trigger: BackendTrigger): void => {
-      void this.reconcileBackendTrigger(
-        path,
-        mapRelative,
-        trigger,
-        (candidate) => {
-          if (!isActive()) return;
-          return listener(candidate, undefined, trigger);
-        },
-        isActive,
-        true,
-        queueScope
-      );
-    };
+    const publish = enqueue(isActive);
     const openNative = (): BackendSubscription | undefined =>
       setFsWatchListener(
         path,
         absolutePath,
-        options,
+        { persistent: opts.persistent },
         {
           publish: (trigger) => {
             controller.onEvent();
@@ -524,19 +447,17 @@ export class ObservationEngine {
           },
           errHandler: this.reportError,
           rawEmitter: (event, name, details) => {
-            // A parent subscription for a single child must not expose sibling names.
             if (
               queueScope !== path &&
               name !== null &&
               sp.relative(queueScope, sp.resolve(path, name)) !== ''
-            )
+            ) {
               return;
+            }
             this.fsw.emitRaw(event, name, details);
           },
           failure: () => {
-            if (controller.onFailure(openNative, isActive)) {
-              publish(recoveryTrigger(absolutePath));
-            }
+            if (controller.onFailure(openNative, isActive)) publish(recoveryTrigger(absolutePath));
           },
         },
         this.fsw.lifecycle.abortController.signal
@@ -545,70 +466,54 @@ export class ObservationEngine {
     return () => controller.close();
   }
 
-  /**
-   * Watch a followed file symlink through the target's parent directory.
-   * macOS also starts a one-shot exact-target fallback: FSEvents can omit the
-   * first directory callback immediately after a subscription is established.
-   */
   subscribeMappedFile(
     logicalPath: string,
     targetPath: string,
     helper: WatchHelper,
     depth: number,
     useExactFallback: boolean = isMacos
-  ): (() => void | Promise<void>) | undefined {
+  ): PathCloser | undefined {
     if (this.fsw.options.backendCapabilities.polling) return;
     const targetDirectory = sp.dirname(targetPath);
     const targetKey = logicalPathKey(targetPath);
     const logicalParent = sp.dirname(logicalPath);
     const generation = this.fsw.lifecycle.generation;
     const directoryController = new NativeRetryController();
-    let mode: MappedFileMode = { kind: 'directory-only' };
+    let exact: BackendSubscription | undefined;
+    let pendingEcho: { snapshot?: MappedFileSnapshot } | undefined;
+    let closed = false;
     const isActive = () =>
-      mode.kind !== 'closed' &&
+      !closed &&
       this.fsw.lifecycle.isActive(generation) &&
       this.isHelperActive(helper, logicalPath);
-    const matchesTarget = (relativePath: string | null): boolean => {
-      if (relativePath === null) return true;
-      const candidate = sp.isAbsolute(relativePath)
-        ? relativePath
-        : sp.resolve(targetDirectory, relativePath);
-      const candidateKey = logicalPathKey(candidate);
-      return isWindows
-        ? candidateKey.toLowerCase() === targetKey.toLowerCase()
-        : candidateKey === targetKey;
-    };
+    const matchesTarget = (relativePath: string | null): boolean =>
+      relativePath === null ||
+      sameName(
+        logicalPathKey(
+          sp.isAbsolute(relativePath) ? relativePath : sp.resolve(targetDirectory, relativePath)
+        ),
+        targetKey
+      );
     const publish = (source: 'directory' | 'exact', trigger: BackendTrigger): void => {
       if (trigger.kind !== 'native' || !matchesTarget(trigger.relativePath) || !isActive()) return;
-      let awaitingEcho:
-        | Extract<MappedFileMode, { kind: 'exact-fired-awaiting-dir-echo' }>
-        | undefined;
-      let recordEchoSnapshot:
-        | Extract<MappedFileMode, { kind: 'exact-fired-awaiting-dir-echo' }>
-        | undefined;
+      let awaitingEcho: { snapshot?: MappedFileSnapshot } | undefined;
+      let recordEcho: { snapshot?: MappedFileSnapshot } | undefined;
       if (source === 'directory') {
-        if (mode.kind === 'dual-active') {
-          const exact = mode.exact;
-          mode = { kind: 'directory-only' };
-          void exact.close();
-        } else if (mode.kind === 'exact-fired-awaiting-dir-echo') {
-          awaitingEcho = mode;
-          mode = { kind: 'directory-only' };
+        if (exact) {
+          const prev = exact;
+          exact = undefined;
+          void prev.close();
+        } else if (pendingEcho) {
+          awaitingEcho = pendingEcho;
+          pendingEcho = undefined;
         }
       } else {
-        if (mode.kind !== 'dual-active') return;
-        const exact = mode.exact;
-        if (directoryController.hasSubscription) {
-          recordEchoSnapshot = { kind: 'exact-fired-awaiting-dir-echo' };
-          mode = recordEchoSnapshot;
-        } else {
-          mode = { kind: 'directory-only' };
-        }
-        void exact.close();
+        if (!exact) return;
+        const prev = exact;
+        exact = undefined;
+        if (directoryController.hasSubscription) pendingEcho = recordEcho = {};
+        void prev.close();
       }
-      // Enqueued with `coalesce = false` on `logicalPath` so an `exact`
-      // reconciliation always finishes populating `recordEchoSnapshot.snapshot`
-      // before any queued `directory` echo reads `awaitingEcho.snapshot`.
       void this.reconcileBackendTrigger(
         targetDirectory,
         true,
@@ -628,9 +533,7 @@ export class ObservationEngine {
             depth - 1,
             EXACT_CANDIDATE
           );
-          if (recordEchoSnapshot) {
-            recordEchoSnapshot.snapshot = await this.mappedFileSnapshot(targetPath);
-          }
+          if (recordEcho) recordEcho.snapshot = await this.mappedFileSnapshot(targetPath);
         },
         isActive,
         false,
@@ -644,23 +547,19 @@ export class ObservationEngine {
         sp.resolve(watchPath),
         { persistent: this.fsw.options.persistent },
         {
-          publish: (trigger: BackendTrigger): void => {
+          publish: (trigger) => {
             if (source === 'directory') directoryController.onEvent();
             publish(source, trigger);
           },
           errHandler: this.reportError,
-          rawEmitter: (event: 'rename' | 'change', relativePath: string | null): void => {
-            if (
-              (source === 'directory' || mode.kind === 'dual-active') &&
-              matchesTarget(relativePath) &&
-              isActive()
-            ) {
+          rawEmitter: (event, relativePath) => {
+            if ((source === 'directory' || exact) && matchesTarget(relativePath) && isActive()) {
               this.fsw.emitRaw(event, relativePath, { watchedPath: logicalPath });
             }
           },
-          failure: (): void => {
+          failure: () => {
             if (source === 'exact') {
-              if (mode.kind === 'dual-active') mode = { kind: 'directory-only' };
+              exact = undefined;
               return;
             }
             if (directoryController.onFailure(() => open('directory'), isActive)) {
@@ -672,16 +571,15 @@ export class ObservationEngine {
       );
     };
     const hasDirectory = directoryController.start(() => open('directory'));
-    const exactSubscription = useExactFallback ? open('exact') : undefined;
-    if (exactSubscription) {
-      mode = { kind: 'dual-active', exact: exactSubscription };
-    }
-    if (!hasDirectory && !exactSubscription) return;
+    exact = useExactFallback ? open('exact') : undefined;
+    if (!hasDirectory && !exact) return;
     return async () => {
-      if (mode.kind === 'closed') return;
-      const exact = mode.kind === 'dual-active' ? mode.exact : undefined;
-      mode = { kind: 'closed' };
-      await Promise.allSettled([directoryController.close(), exact?.close()]);
+      if (closed) return;
+      closed = true;
+      const prevExact = exact;
+      exact = undefined;
+      pendingEcho = undefined;
+      await Promise.allSettled([directoryController.close(), prevExact?.close()]);
     };
   }
 
@@ -695,11 +593,6 @@ export class ObservationEngine {
     }
   }
 
-  /**
-   * macOS can follow an exact symlink handle and miss the link's own removal.
-   * Check only link existence so target-directory activity stays invisible when
-   * followSymlinks is disabled.
-   */
   watchSymlinkDeletion(path: string, force = false): (() => void) | undefined {
     if ((!isMacos && !force) || this.fsw.options.backendCapabilities.polling) return;
     const fsw = this.fsw;
@@ -708,7 +601,6 @@ export class ObservationEngine {
     const basename = sp.basename(path);
     let active = true;
     let timer: SchedulerTimer | undefined;
-
     const schedule = () => {
       timer = fsw.scheduler.setTimeout(() => {
         timer = undefined;
@@ -730,7 +622,6 @@ export class ObservationEngine {
       if (!fsw.options.persistent) timer.unref();
     };
     schedule();
-
     return () => {
       if (!active) return;
       active = false;
@@ -739,10 +630,6 @@ export class ObservationEngine {
     };
   }
 
-  /**
-   * Map one backend notification into a logical candidate and serialize its
-   * filesystem reconciliation in the owning watcher instance.
-   */
   reconcileBackendTrigger(
     scope: string,
     mapRelative: boolean,
@@ -764,10 +651,9 @@ export class ObservationEngine {
       candidate = resolved;
     }
     if (!isActive() || this.fsw.isUnwatched(candidate)) return Promise.resolve();
-    const rootKey = logicalPathKey(queueScope);
     const candidateKey = logicalPathKey(candidate);
     return this.fsw.reconciliation.enqueue(
-      rootKey,
+      logicalPathKey(queueScope),
       async () => {
         if (!isActive() || this.fsw.isUnwatched(candidateKey)) return;
         await reconcile(candidate);
@@ -776,10 +662,6 @@ export class ObservationEngine {
     );
   }
 
-  /**
-   * Watch a file and emit add event if warranted.
-   * @returns closer for the watcher instance
-   */
   handleFile(
     file: Path,
     stats: Stats,
@@ -790,79 +672,62 @@ export class ObservationEngine {
     retainObservation = false,
     priorWh?: WatchHelper,
     depth = 0
-  ): (() => void | Promise<void>) | undefined {
-    if (this.fsw.closed) {
-      return;
-    }
+  ): PathCloser | undefined {
+    if (this.fsw.closed) return;
     const dirname = sp.dirname(file);
     const basename = sp.basename(file);
     const parent = this.fsw.tree.getDirectory(dirname);
-
-    // if the file is already being watched, do nothing
     if (parent.has(basename)) return;
-    // kick off the watcher
-    const watchesFile = watchResource && this.fsw.options.backendCapabilities.polling;
-    let closer: (() => void | Promise<void>) | undefined;
-    if (watchesFile) {
+
+    let closer: PathCloser | undefined;
+    if (watchResource && this.fsw.options.backendCapabilities.polling) {
       const pathGeneration = this.fsw.capturePathGeneration();
       const isActive = () => this.fsw.isPathGenerationActive(file, pathGeneration);
-      // A polled file whose path now holds a directory is gone, not changed. Its watched
-      // parent or the wait for a requested root then adds the directory.
-      const listener = async (_path: Path, current?: Stats) => {
-        if (!current || current.mtimeMs === 0) {
-          try {
-            current = await (this.fsw.options.followSymlinks ? stat : lstat)(file);
-          } catch (error) {
-            if (!isActive()) return;
-            if (isMissingError(error)) this.fsw.removePath(dirname, basename);
-            else this.reportError(error);
+      closer = this.subscribePath(
+        file,
+        async (_path, current) => {
+          if (!current || current.mtimeMs === 0) {
+            try {
+              current = await (this.fsw.options.followSymlinks ? stat : lstat)(file);
+            } catch (error) {
+              if (!isActive()) return;
+              if (isMissingError(error)) this.fsw.removePath(dirname, basename);
+              else this.reportError(error);
+              return;
+            }
+          }
+          if (!isActive() || !parent.has(basename)) return;
+          if (this.fsw.isIgnored(file) || this.fsw.isIgnored(file, current)) {
+            this.fsw.removePath(dirname, basename);
             return;
           }
-        }
-        if (!isActive() || !parent.has(basename)) return;
-        // A poll can return target stats. Check the current link as well as stats predicates.
-        if (this.fsw.isIgnored(file) || this.fsw.isIgnored(file, current)) {
+          if (!current.isDirectory()) {
+            this.fsw.emitEvent(EV.CHANGE, file, current);
+            this.fsw.tree.recordObserved(file, current, 'change');
+            return;
+          }
+          const key = logicalPathKey(file);
+          if (this.fsw.tree.watched.has(key)) return;
+          const wasSymlink = this.fsw.tree.symlinkPaths.has(key);
+          const isRoot = this.fsw.isRoot(file);
           this.fsw.removePath(dirname, basename);
-          return;
-        }
-        if (!current.isDirectory()) {
-          this.fsw.emitEvent(EV.CHANGE, file, current);
-          this.fsw.tree.recordObserved(file, current, 'change');
-          return;
-        }
-        const key = logicalPathKey(file);
-        if (this.fsw.tree.watched.has(key)) return;
-        const wasSymlink = this.fsw.tree.symlinkPaths.has(key);
-        const isRoot = this.fsw.isRoot(file);
-        this.fsw.removePath(dirname, basename);
-        // An external target changing kind leaves the watched parent's mtime unchanged.
-        if (wasSymlink && !isRoot && isActive()) {
-          const linkHelper = priorWh?.fork(file);
-          if (linkHelper) linkHelper.observationTrigger = undefined;
-          await this.addPathOnce(file, false, linkHelper, depth);
-        }
-      };
-      closer = this.subscribePath(file, listener, stats);
+          if (wasSymlink && !isRoot && isActive()) {
+            const linkHelper = priorWh?.fork(file);
+            if (linkHelper) linkHelper.observationTrigger = undefined;
+            await this.addPathOnce(file, false, linkHelper, depth);
+          }
+        },
+        stats
+      );
     }
     parent.add(basename);
     this.fsw.tree.recordObserved(file, stats, 'add', trigger, initialRecursive, retainObservation);
-
-    // emit an add event if we're supposed to
     if (!(initialAdd && this.fsw.options.ignoreInitial) && !this.fsw.isIgnored(file, stats)) {
       this.fsw.emitEvent(EV.ADD, file, stats);
     }
-
     return closer;
   }
 
-  /**
-   * Handle symlinks encountered while reading a dir.
-   * @param entry returned by readdirp
-   * @param directory path of dir being read
-   * @param path of this item
-   * @param item basename of this item
-   * @returns true if no more processing is needed for this entry.
-   */
   async handleSymlink(
     entry: EntryInfo,
     directory: string,
@@ -871,29 +736,21 @@ export class ObservationEngine {
     initialAdd: boolean,
     wh?: WatchHelper
   ): Promise<boolean | undefined> {
-    if (this.fsw.closed || (wh && !this.isHelperActive(wh, path))) {
-      return;
-    }
+    if (this.fsw.closed || (wh && !this.isHelperActive(wh, path))) return;
     const full = logicalPathKey(entry.fullPath);
     const dir = this.fsw.tree.getDirectory(directory);
-
     if (!this.fsw.options.followSymlinks) {
-      // watch symlink directly (don't follow) and detect changes
       let linkPath: string | Stats;
       try {
         linkPath = await readLinkOrReplacement(path);
       } catch (error) {
-        if (!isMissingError(error) && (!wh || this.isHelperActive(wh, path)))
+        if (!isMissingError(error) && (!wh || this.isHelperActive(wh, path))) {
           this.reportError(error);
+        }
         return true;
       }
-
-      if (this.fsw.closed || (wh && !this.isHelperActive(wh, path))) {
-        return true;
-      }
+      if (this.fsw.closed || (wh && !this.isHelperActive(wh, path))) return true;
       if (typeof linkPath !== 'string') {
-        // Let the scanner add the replacement with fresh stats and filters.
-        // Removing a directly watched path already schedules its re-add.
         if (!dir.has(item)) return false;
         const isRoot = this.fsw.isRoot(path);
         this.fsw.removePath(directory, item);
@@ -920,12 +777,9 @@ export class ObservationEngine {
       }
       return true;
     }
-
-    // don't follow the same symlink more than once
     if (this.fsw.tree.symlinkPaths.has(full) || this.fsw.tree.resolvingSymlinks.has(full)) {
       return true;
     }
-
     this.fsw.tree.resolvingSymlinks.add(full);
   }
 
@@ -939,16 +793,13 @@ export class ObservationEngine {
     listed?: ListedFileSnapshots
   ): Promise<void> | undefined {
     if (!this.isHelperActive(wh, directory)) return;
-    // Normalize the directory name on Windows
     directory = sp.join(directory, '');
-
     const directoryKey = logicalPathKey(directory);
     const previous = this.fsw.tree.getDirectory(wh.watchPath);
     const current = new Set<string>();
     const rescan = listed !== undefined && listed.hasListing();
     if (rescan) listed.prepareRescan();
 
-    // Only a requested child may reach user predicates in a targeted scan.
     const filterEntry = (entry: EntryInfo) =>
       (target === undefined || entry.path === target) && wh.filterEntry(entry);
     const stream = this.fsw.createScanStream(directory, {
@@ -957,17 +808,15 @@ export class ObservationEngine {
       directoryFilter: filterEntry,
     });
     if (!stream) return;
+
     const scan = consumeDirectoryStream(stream, (entry) => {
-      if (!this.isHelperActive(wh, directory)) return;
+      if (!this.isHelperActive(wh, directory) || !entry.stats) return;
       const stats = entry.stats;
-      if (!stats) return;
       const item = entry.path;
       let path = sp.join(directory, item);
       if (!this.isHelperActive(wh, path)) return;
       current.add(item);
 
-      // The parent can be scanned before the replaced file's own poll: drop the file
-      // first, so the directory now at its path is added.
       const replacedFile =
         this.fsw.options.backendCapabilities.polling &&
         target === undefined &&
@@ -976,6 +825,7 @@ export class ObservationEngine {
         !this.fsw.tree.watched.has(logicalPathKey(path));
       if (replacedFile) this.fsw.removePath(directory, item);
       const shouldAdd = replacedFile || target !== undefined || !previous.has(item);
+
       if (target === undefined && !stats.isSymbolicLink() && !stats.isDirectory()) {
         if (listed) {
           if (rescan) {
@@ -1018,72 +868,48 @@ export class ObservationEngine {
 
       if (rescan) listed.delete(item);
       return (async () => {
-        let resolvingSymlinkKey: string | undefined;
+        let resolvingKey: string | undefined;
         if (stats.isSymbolicLink()) {
-          if (await this.handleSymlink(entry, directory, path, item, initialAdd, wh)) {
-            return;
-          }
-          resolvingSymlinkKey = logicalPathKey(entry.fullPath);
+          if (await this.handleSymlink(entry, directory, path, item, initialAdd, wh)) return;
+          resolvingKey = logicalPathKey(entry.fullPath);
         }
-
         try {
           if (!this.isHelperActive(wh, path)) return;
-          // Files that present in current directory snapshot
-          // but absent in previous are added to watch list and
-          // emit `add` event.
           if (shouldAdd || !previous.has(item)) {
-            // ensure relativeness of path is preserved in case of watcher reuse
-            path = sp.join(dir, sp.relative(dir, path));
-
-            await this.addPathOnce(path, initialAdd, wh, depth + 1);
+            await this.addPathOnce(sp.join(dir, sp.relative(dir, path)), initialAdd, wh, depth + 1);
           }
         } finally {
-          if (resolvingSymlinkKey) this.fsw.tree.resolvingSymlinks.delete(resolvingSymlinkKey);
+          if (resolvingKey) this.fsw.tree.resolvingSymlinks.delete(resolvingKey);
         }
       })();
     });
 
     return scan.then(async ({ complete, error, failures }) => {
-      // Repeated overflows reuse this snapshot. Retain only the latest listing,
-      // independently of whether a missing entry can be removed from the tree.
       if (rescan) listed.prune(current);
       failures.forEach(this.reportError);
-
       if (error) {
         if (isMissingError(error) && this.isHelperActive(wh, directory)) {
-          const affectedPath = target ? sp.join(directory, target) : directory;
+          const affected = target ? sp.join(directory, target) : directory;
           let disappeared = false;
-          let becameNonDirectory = false;
+          let becameNonDir = false;
           try {
-            const currentStats = target ? await lstat(affectedPath) : await stat(affectedPath);
-            becameNonDirectory = !target && !currentStats.isDirectory();
+            const currentStats = target ? await lstat(affected) : await stat(affected);
+            becameNonDir = !target && !currentStats.isDirectory();
           } catch (stateError) {
             if (isMissingError(stateError)) disappeared = true;
             else this.reportError(stateError);
           }
-
           if (target) {
             if (disappeared && previous.has(target)) this.fsw.removePath(directory, target);
-          } else if (
-            (disappeared || becameNonDirectory) &&
-            this.fsw.tree.watched.has(directoryKey)
-          ) {
+          } else if ((disappeared || becameNonDir) && this.fsw.tree.watched.has(directoryKey)) {
             this.fsw.removePath(sp.dirname(directory), sp.basename(directory), true);
-            if (becameNonDirectory) {
-              await this.addPathOnce(directory, false, wh, depth);
-            }
+            if (becameNonDir) await this.addPathOnce(directory, false, wh, depth);
           }
         } else {
           this.reportError(error);
         }
       }
-      if (!complete || !this.isHelperActive(wh, directory)) {
-        return;
-      }
-
-      // Entries tracked but absent from this listing are removed only once
-      // lstat confirms they are gone: another queue may have added them after
-      // the listing, and readdirp reports unreadable entries as warnings.
+      if (!complete || !this.isHelperActive(wh, directory)) return;
       await Promise.all(
         previous
           .getChildren()
@@ -1110,11 +936,6 @@ export class ObservationEngine {
     if (this.isHelperActive(wh, path) && entry.has(item)) this.fsw.removePath(directory, item);
   }
 
-  /**
-   * Populate the logical directory tree beneath one native recursive watcher.
-   * Regular entries are consumed synchronously from readdirp's stat-bearing
-   * stream; only symlinks need the full per-path add machinery.
-   */
   scanRecursiveTree(
     dir: string,
     initialAdd: boolean,
@@ -1125,19 +946,16 @@ export class ObservationEngine {
     if (!this.isHelperActive(wh, dir)) return;
     const fsw = this.fsw;
     const maxDepth = fsw.options.depth;
-    const remainingDepth = maxDepth === undefined ? undefined : maxDepth - baseDepth;
     const stream = fsw.createScanStream(dir, {
-      fileFilter: (entry: EntryInfo) => wh.filterEntry(entry),
-      directoryFilter: (entry: EntryInfo) =>
-        !entry.stats?.isSymbolicLink() && wh.filterEntry(entry),
-      depth: remainingDepth,
+      fileFilter: (entry) => wh.filterEntry(entry),
+      directoryFilter: (entry) => !entry.stats?.isSymbolicLink() && wh.filterEntry(entry),
+      depth: maxDepth === undefined ? undefined : maxDepth - baseDepth,
     });
     if (!stream) return;
 
     return consumeDirectoryStream(stream, (entry) => {
-      if (!this.isHelperActive(wh, dir)) return;
+      if (!this.isHelperActive(wh, dir) || !entry.stats) return;
       const stats = entry.stats;
-      if (!stats) return;
       const path = sp.join(dir, entry.path);
       if (!this.isHelperActive(wh, path)) return;
       const directory = sp.dirname(path);
@@ -1146,7 +964,6 @@ export class ObservationEngine {
         rescan.seen.add(logicalPathKey(path));
         if (stats.isDirectory()) rescan.directories.push(path);
       }
-
       if (stats.isSymbolicLink()) {
         return (async () => {
           if (await this.handleSymlink(entry, directory, path, item, initialAdd, wh)) return;
@@ -1156,18 +973,19 @@ export class ObservationEngine {
             const linkHelper = wh.fork(path);
             await this.populateAncestry(linkHelper, dir, directory);
             if (!this.isHelperActive(linkHelper, path)) return;
-            const entryDepth = baseDepth + entry.path.split(/[/\\]/).length;
-            await this.addPathOnce(path, initialAdd, linkHelper, entryDepth);
+            await this.addPathOnce(
+              path,
+              initialAdd,
+              linkHelper,
+              baseDepth + entry.path.split(/[/\\]/).length
+            );
           } finally {
-            this.fsw.tree.resolvingSymlinks.delete(full);
+            fsw.tree.resolvingSymlinks.delete(full);
           }
         })();
       }
-
       const parent = fsw.tree.getDirectory(directory);
       if (parent.has(item)) {
-        // A rescan stands in for invalidations the backend dropped, so it also
-        // reports writes to files whose recorded stat fact no longer matches.
         if (rescan && stats.isFile() && fsw.tree.changedSinceObserved(path, stats)) {
           fsw.tree.recordObserved(path, stats, 'change', undefined, false, true);
           fsw.emitEvent(EV.CHANGE, path, stats);
@@ -1188,17 +1006,10 @@ export class ObservationEngine {
     });
   }
 
-  /**
-   * Reconcile a whole recursive root after an invalidation that names no path
-   * (a backend buffer overflow) or a replay buffer overflow. A shallow root
-   * listing would miss every change below the first level.
-   */
   async rescanRecursiveTree(dir: string, wh: WatchHelper, baseDepth: number): Promise<void> {
     const rescan: RecursiveRescan = { seen: new Set(), directories: [dir], complete: false };
     await this.scanRecursiveTree(dir, false, wh, baseDepth, rescan);
     if (!rescan.complete || !this.isHelperActive(wh, dir)) return;
-    // Only fully listed real directories can prove that a child is gone;
-    // symlinked and ignored subtrees are not descended into.
     const missing: string[] = [];
     for (const directory of rescan.directories) {
       for (const item of this.fsw.tree.peekDirectory(directory)?.getChildren() ?? []) {
@@ -1206,10 +1017,9 @@ export class ObservationEngine {
         if (!rescan.seen.has(logicalPathKey(path))) missing.push(path);
       }
     }
-    missing.sort((left, right) => left.length - right.length);
+    missing.sort((a, b) => a.length - b.length);
     for (const path of missing) {
       const entry = this.fsw.tree.peekDirectory(sp.dirname(path));
-      // An ancestor removed earlier in this pass already took its subtree.
       if (entry?.has(sp.basename(path))) {
         await this.removeIfMissing(wh, sp.dirname(path), sp.basename(path), entry);
       }
@@ -1218,6 +1028,10 @@ export class ObservationEngine {
 
   isHelperActive(wh: WatchHelper, path: string = wh.watchPath): boolean {
     return this.fsw.isPathGenerationActive(path, wh.pathGeneration);
+  }
+
+  private isOwnedActive(wh: WatchHelper, ownerPath?: string, path: string = wh.watchPath): boolean {
+    return this.isHelperActive(wh, path) && (!ownerPath || this.isHelperActive(wh, ownerPath));
   }
 
   private candidateDepth(root: string, candidate: string): number {
@@ -1229,9 +1043,8 @@ export class ObservationEngine {
     if (!this.fsw.options.followSymlinks) return;
     const relative = sp.relative(root, directory);
     if (!relative) return;
-    const parts = relative.split(sp.sep);
     let ancestor = root;
-    for (const part of parts) {
+    for (const part of relative.split(sp.sep)) {
       ancestor = sp.join(ancestor, part);
       try {
         wh.realpathAncestry.add(logicalPathKey(await fsrealpath(ancestor)));
@@ -1241,13 +1054,24 @@ export class ObservationEngine {
     }
   }
 
+  private async checkDirStatus(dirPath: string): Promise<'dir' | 'missing' | 'non-dir' | 'error'> {
+    try {
+      const s = await statFollowed(dirPath, this.fsw.options.followSymlinks);
+      return s.isDirectory() ? 'dir' : 'non-dir';
+    } catch (error) {
+      if (isMissingError(error)) return 'missing';
+      this.reportError(error);
+      return 'error';
+    }
+  }
+
   private async hasIgnoredUntrackedAncestor(root: string, candidate: string): Promise<boolean> {
     const relative = sp.relative(root, candidate);
     if (!relative) return false;
     const parts = relative.split(sp.sep);
     let ancestor = root;
-    for (let index = 0; index < parts.length - 1; index++) {
-      ancestor = sp.join(ancestor, parts[index]);
+    for (let i = 0; i < parts.length - 1; i++) {
+      ancestor = sp.join(ancestor, parts[i]);
       if (this.fsw.tree.peekDirectory(ancestor)) continue;
       let ancestorStats: Stats;
       try {
@@ -1262,16 +1086,14 @@ export class ObservationEngine {
         return true;
       }
       if (ancestorStats.isSymbolicLink() && this.fsw.options.followSymlinks) {
-        let targetStats: Stats;
         try {
-          targetStats = await stat(ancestor);
+          if (this.fsw.isIgnored(ancestor, await stat(ancestor))) {
+            this.removeIgnoredCandidate(root, ancestor);
+            return true;
+          }
         } catch (error) {
           if (isMissingError(error)) return false;
           this.reportError(error);
-          return true;
-        }
-        if (this.fsw.isIgnored(ancestor, targetStats)) {
-          this.removeIgnoredCandidate(root, ancestor);
           return true;
         }
       }
@@ -1280,13 +1102,13 @@ export class ObservationEngine {
   }
 
   private candidateIgnored(root: string, candidate: string, stats?: Stats): boolean {
+    if (this.fsw.isIgnored(root)) return true;
     const relative = sp.relative(root, candidate);
-    let ancestor = root;
-    if (this.fsw.isIgnored(ancestor)) return true;
     if (relative) {
       const parts = relative.split(sp.sep);
-      for (let index = 0; index < parts.length - 1; index++) {
-        ancestor = sp.join(ancestor, parts[index]);
+      let ancestor = root;
+      for (let i = 0; i < parts.length - 1; i++) {
+        ancestor = sp.join(ancestor, parts[i]);
         if (this.fsw.isIgnored(ancestor)) return true;
       }
     }
@@ -1297,9 +1119,7 @@ export class ObservationEngine {
     if (candidate === root) return;
     const parentPath = sp.dirname(candidate);
     const item = sp.basename(candidate);
-    if (this.fsw.tree.peekDirectory(parentPath)?.has(item)) {
-      this.fsw.removePath(parentPath, item);
-    }
+    if (this.fsw.tree.peekDirectory(parentPath)?.has(item)) this.fsw.removePath(parentPath, item);
   }
 
   private async highestMissingPath(root: string, candidate: string): Promise<string> {
@@ -1316,10 +1136,25 @@ export class ObservationEngine {
         }
       }
       missing = ancestor;
-      if (ancestor === root) return missing;
       const parent = sp.dirname(ancestor);
-      if (parent === ancestor) return missing;
+      if (ancestor === root || parent === ancestor) return missing;
       ancestor = parent;
+    }
+  }
+
+  private async addFollowedSymlink(
+    root: string,
+    parentPath: string,
+    candidate: string,
+    rootHelper: WatchHelper,
+    helper: () => WatchHelper,
+    depth: number
+  ): Promise<void> {
+    const linkHelper = helper().fork(candidate);
+    linkHelper.recursiveRoot = undefined;
+    await this.populateAncestry(linkHelper, root, parentPath);
+    if (this.isHelperActive(rootHelper, candidate)) {
+      await this.addPathOnce(candidate, false, linkHelper, depth);
     }
   }
 
@@ -1331,8 +1166,6 @@ export class ObservationEngine {
     baseDepth = 0,
     exact?: ExactCandidate
   ): Promise<void> {
-    // An exact subscription observes one path inside `root`; an untracked or
-    // unreadable candidate never justifies scanning its siblings.
     const fsw = this.fsw;
     if (!this.isHelperActive(rootHelper, root)) return;
     let localHelper: WatchHelper | undefined;
@@ -1353,12 +1186,9 @@ export class ObservationEngine {
     const maxDepth = fsw.options.depth;
     if (maxDepth !== undefined && depth > maxDepth + 1) return;
     if (!fsw.options.followSymlinks && !exact && candidate !== root) {
-      // lstat(candidate) still follows intermediate links. A recursive backend
-      // can report a nested name before reporting the replaced directory.
-      const parts = sp.relative(root, candidate).split(sp.sep);
       let ancestor = root;
       try {
-        for (const part of parts) {
+        for (const part of sp.relative(root, candidate).split(sp.sep)) {
           if ((await lstat(ancestor)).isSymbolicLink()) return;
           ancestor = sp.join(ancestor, part);
         }
@@ -1367,7 +1197,6 @@ export class ObservationEngine {
           this.reportError(error);
           return;
         }
-        // Continue with the normal missing-path reconciliation below.
       }
       if (!this.isHelperActive(rootHelper, candidate)) return;
     }
@@ -1380,23 +1209,23 @@ export class ObservationEngine {
       if (!this.isHelperActive(rootHelper, candidate)) return;
     }
 
+    const rescanAncestor = (dirPath: string) =>
+      this.readDirectory(
+        dirPath,
+        false,
+        helper().fork(dirPath),
+        undefined,
+        dirPath,
+        Math.max(0, baseDepth + this.candidateDepth(root, dirPath))
+      );
+
     let stats: Stats;
     try {
       stats = await lstat(candidate);
     } catch (error) {
       if (!isMissingError(error)) {
         this.reportError(error);
-        if (exact) return;
-        const ancestor = candidate === root ? root : sp.dirname(candidate);
-        const ancestorDepth = Math.max(0, baseDepth + this.candidateDepth(root, ancestor));
-        await this.readDirectory(
-          ancestor,
-          false,
-          helper().fork(ancestor),
-          undefined,
-          ancestor,
-          ancestorDepth
-        );
+        if (!exact) await rescanAncestor(candidate === root ? root : sp.dirname(candidate));
         return;
       }
       if (fsw.closed) return;
@@ -1410,18 +1239,8 @@ export class ObservationEngine {
       }
       const parentPath = sp.dirname(missingPath);
       const item = sp.basename(missingPath);
-      if (fsw.tree.getDirectory(parentPath).has(item)) {
-        fsw.removePath(parentPath, item);
-      } else if (!exact) {
-        await this.readDirectory(
-          parentPath,
-          false,
-          helper().fork(parentPath),
-          undefined,
-          parentPath,
-          Math.max(0, baseDepth + this.candidateDepth(root, parentPath))
-        );
-      }
+      if (fsw.tree.getDirectory(parentPath).has(item)) fsw.removePath(parentPath, item);
+      else if (!exact) await rescanAncestor(parentPath);
       return;
     }
 
@@ -1446,12 +1265,9 @@ export class ObservationEngine {
 
     if (candidate === root) {
       if (!stats.isDirectory()) return;
-      // A nameless invalidation of a recursive root can stand for any change in the tree.
-      if (rootHelper.recursiveRoot === root) {
+      if (rootHelper.recursiveRoot === root)
         await this.rescanRecursiveTree(root, helper(), baseDepth);
-      } else {
-        await this.readDirectory(root, false, helper(), undefined, root, baseDepth);
-      }
+      else await this.readDirectory(root, false, helper(), undefined, root, baseDepth);
       return;
     }
 
@@ -1459,25 +1275,19 @@ export class ObservationEngine {
     const item = sp.basename(candidate);
     let parent = fsw.tree.peekDirectory(parentPath);
     if (!parent) {
-      if (parentPath !== root) {
-        // A recursive watch can report a descendant first while an ancestor directory
-        // is still tracked as the file it replaced. Walk up to that tracked ancestor
-        // and replace it, which scans its subtree too.
-        let ancestor = parentPath;
-        while (ancestor !== root) {
-          const ancestorParent = sp.dirname(ancestor);
-          if (ancestorParent === ancestor) break;
-          const ancestorParentEntry = fsw.tree.peekDirectory(ancestorParent);
-          if (ancestorParentEntry?.has(sp.basename(ancestor))) {
-            if (!fsw.tree.symlinkPaths.has(logicalPathKey(ancestor))) {
-              await this.reconcileNativeTrigger(root, rootHelper, trigger, ancestor, baseDepth);
-              return;
-            }
-            break;
+      for (let ancestor = parentPath; ancestor !== root; ) {
+        const ancestorParent = sp.dirname(ancestor);
+        if (ancestorParent === ancestor) break;
+        const entry = fsw.tree.peekDirectory(ancestorParent);
+        if (entry?.has(sp.basename(ancestor))) {
+          if (!fsw.tree.symlinkPaths.has(logicalPathKey(ancestor))) {
+            await this.reconcileNativeTrigger(root, rootHelper, trigger, ancestor, baseDepth);
+            return;
           }
-          if (ancestorParentEntry) break;
-          ancestor = ancestorParent;
+          break;
         }
+        if (entry) break;
+        ancestor = ancestorParent;
       }
       parent = fsw.tree.getDirectory(parentPath);
     }
@@ -1503,7 +1313,6 @@ export class ObservationEngine {
         if (!tracked) fsw.tree.recordObserved(candidate, stats, 'add', trigger);
         return;
       }
-      // Reapply stat predicates and use the normal file or directory transition.
       stats = target;
       fsw.tree.symlinkPaths.delete(logicalPathKey(candidate));
       if (this.candidateIgnored(root, candidate, stats)) {
@@ -1530,16 +1339,11 @@ export class ObservationEngine {
           currentTarget === undefined ||
           logicalPathKey(previousTarget) !== logicalPathKey(currentTarget));
       if (targetChanged) {
-        const previousKind = fsw.tree.observed.get(logicalKey)?.kind;
         const isRoot = fsw.isRoot(candidate);
-        fsw.removePath(parentPath, item, previousKind === 'directory');
-        // removePath already re-arms a directly watched root via rewatchMissingPath.
-        if (isRoot || !currentTarget || !this.isHelperActive(rootHelper, candidate)) return;
-        const linkHelper = helper().fork(candidate);
-        linkHelper.recursiveRoot = undefined;
-        await this.populateAncestry(linkHelper, root, parentPath);
-        if (!this.isHelperActive(rootHelper, candidate)) return;
-        await this.addPathOnce(candidate, false, linkHelper, depth);
+        fsw.removePath(parentPath, item, fsw.tree.observed.get(logicalKey)?.kind === 'directory');
+        if (!isRoot && currentTarget && this.isHelperActive(rootHelper, candidate)) {
+          await this.addFollowedSymlink(root, parentPath, candidate, rootHelper, helper, depth);
+        }
         return;
       }
       const initialCreate = fsw.tree.consumeInitialCreate(
@@ -1551,28 +1355,28 @@ export class ObservationEngine {
       if (initialCreate !== undefined) {
         if (initialCreate) {
           fsw.closePath(candidate, true);
-          const linkHelper = helper().fork(candidate);
-          linkHelper.recursiveRoot = undefined;
-          await this.populateAncestry(linkHelper, root, parentPath);
-          if (!this.isHelperActive(rootHelper, candidate)) return;
-          await this.addPathOnce(candidate, false, linkHelper, depth);
+          await this.addFollowedSymlink(root, parentPath, candidate, rootHelper, helper, depth);
         }
         return;
       }
       if (!tracked) {
-        const linkHelper = helper().fork(candidate);
-        linkHelper.recursiveRoot = undefined;
-        await this.populateAncestry(linkHelper, root, parentPath);
-        if (!this.isHelperActive(rootHelper, candidate)) return;
-        await this.addPathOnce(candidate, false, linkHelper, depth);
+        await this.addFollowedSymlink(root, parentPath, candidate, rootHelper, helper, depth);
       } else if (!fsw.tree.watched.has(logicalKey)) {
         fsw.emitEvent(EV.CHANGE, candidate, stats);
       }
       return;
     }
 
+    const replaceTracked = async (wasDirectory: boolean, addHelper: WatchHelper) => {
+      const isRoot = fsw.isRoot(candidate);
+      fsw.removePath(parentPath, item, wasDirectory);
+      if (!isRoot && this.isHelperActive(rootHelper, candidate)) {
+        await this.addPathOnce(candidate, false, addHelper, depth);
+      }
+    };
+
     if (stats.isDirectory()) {
-      const directoryHelper = helper().fork(candidate);
+      const dirHelper = helper().fork(candidate);
       const initialCreate = fsw.tree.consumeInitialCreate(
         candidate,
         stats,
@@ -1582,24 +1386,16 @@ export class ObservationEngine {
       if (initialCreate !== undefined) {
         if (initialCreate) {
           fsw.closePath(candidate, true);
-          await this.addPathOnce(candidate, false, directoryHelper, depth);
+          await this.addPathOnce(candidate, false, dirHelper, depth);
         }
         return;
       }
       const wasFile = tracked && !fsw.tree.watched.has(logicalPathKey(candidate));
-      if (!tracked) {
-        await this.addPathOnce(candidate, false, directoryHelper, depth);
-      } else if (wasFile || fsw.tree.replacedSinceObserved(candidate, stats)) {
-        // A file became a directory, or the directory was deleted and recreated before
-        // this callback ran (an inode-bound handle still watches the old one): replace
-        // the whole entry. removePath already re-arms a directly watched root.
-        const isRoot = fsw.isRoot(candidate);
-        fsw.removePath(parentPath, item, !wasFile);
-        if (!isRoot && this.isHelperActive(rootHelper, candidate)) {
-          await this.addPathOnce(candidate, false, directoryHelper, depth);
-        }
+      if (!tracked) await this.addPathOnce(candidate, false, dirHelper, depth);
+      else if (wasFile || fsw.tree.replacedSinceObserved(candidate, stats)) {
+        await replaceTracked(!wasFile, dirHelper);
       } else if (maxDepth === undefined || depth <= maxDepth) {
-        await this.readDirectory(candidate, false, directoryHelper, undefined, candidate, depth);
+        await this.readDirectory(candidate, false, dirHelper, undefined, candidate, depth);
       }
       return;
     }
@@ -1607,27 +1403,16 @@ export class ObservationEngine {
     if (!tracked) {
       await this.addPathOnce(candidate, false, helper(), depth);
     } else if (fsw.tree.watched.has(logicalPathKey(candidate))) {
-      // A tracked directory was replaced by a file before its removal callback ran.
-      const isRoot = fsw.isRoot(candidate);
-      fsw.removePath(parentPath, item, true);
-      if (!isRoot && this.isHelperActive(rootHelper, candidate)) {
-        await this.addPathOnce(candidate, false, helper(), depth);
-      }
+      await replaceTracked(true, helper());
     } else if (!fsw.tree.isDuplicateObservation(candidate, stats, trigger)) {
       fsw.emitEvent(EV.CHANGE, candidate, stats);
     }
   }
 
-  /**
-   * Keep a Windows parent handle for a directly watched directory. Windows can
-   * silently retire the directory's own handle when an empty root is removed;
-   * its parent still receives the namespace transition and can reconcile it.
-   */
-  watchRootParent(dir: string, wh: WatchHelper): (() => void | Promise<void>) | undefined {
+  watchRootParent(dir: string, wh: WatchHelper): PathCloser | undefined {
     if (!this.fsw.options.backendCapabilities.perDirectory || !isWindows) return;
     const parentPath = sp.dirname(dir);
     if (sp.resolve(parentPath) === sp.resolve(dir)) return;
-
     const canonicalParent = sp.normalize(sp.toNamespacedPath(sp.resolve(parentPath))).toLowerCase();
     const rootName = sp.basename(dir).toLowerCase();
     const generation = this.fsw.lifecycle.generation;
@@ -1644,41 +1429,38 @@ export class ObservationEngine {
     };
     const isActive = () =>
       active && this.fsw.lifecycle.isActive(generation) && this.isHelperActive(wh, dir);
-    const publish = (trigger: BackendTrigger): void => {
-      if (trigger.kind !== 'native' || !matchesRoot(trigger.relativePath) || !isActive()) return;
-      void this.reconcileBackendTrigger(
-        dir,
-        false,
-        trigger,
-        async () => {
-          let rootStats: Stats;
-          try {
-            rootStats = await lstat(dir);
-          } catch (error) {
-            if (isMissingError(error)) {
-              this.fsw.removePath(parentPath, sp.basename(dir), true);
-            } else {
-              this.reportError(error);
-            }
-            return;
-          }
-          if (!isActive()) return;
-          if (!rootStats.isDirectory()) {
-            this.fsw.removePath(parentPath, sp.basename(dir), true);
-            await this.addPathOnce(dir, false, wh, 0);
-            return;
-          }
-          await this.readDirectory(dir, false, wh, undefined, dir, 0);
-        },
-        isActive
-      );
-    };
     const subscription = setFsWatchListener(
       parentPath,
       sp.resolve(parentPath),
       { persistent: this.fsw.options.persistent },
       {
-        publish,
+        publish: (trigger) => {
+          if (trigger.kind !== 'native' || !matchesRoot(trigger.relativePath) || !isActive())
+            return;
+          void this.reconcileBackendTrigger(
+            dir,
+            false,
+            trigger,
+            async () => {
+              let rootStats: Stats;
+              try {
+                rootStats = await lstat(dir);
+              } catch (error) {
+                if (isMissingError(error)) this.fsw.removePath(parentPath, sp.basename(dir), true);
+                else this.reportError(error);
+                return;
+              }
+              if (!isActive()) return;
+              if (!rootStats.isDirectory()) {
+                this.fsw.removePath(parentPath, sp.basename(dir), true);
+                await this.addPathOnce(dir, false, wh, 0);
+                return;
+              }
+              await this.readDirectory(dir, false, wh, undefined, dir, 0);
+            },
+            isActive
+          );
+        },
         errHandler: this.reportError,
         rawEmitter: (event, relativePath, details) => {
           if (matchesRoot(relativePath)) this.fsw.emitRaw(event, relativePath, details);
@@ -1699,12 +1481,12 @@ export class ObservationEngine {
     initialAdd: boolean,
     depth: number,
     wh: WatchHelper
-  ): Promise<(() => void | Promise<void>) | false | undefined> {
+  ): Promise<PathCloser | false | undefined> {
     const fsw = this.fsw;
     const generation = fsw.lifecycle.generation;
     const rootKey = logicalPathKey(dir);
     const session = new DirectoryInitSession<NativeTrigger>();
-    const fallbackClosers: Array<() => void | Promise<void>> = [];
+    const fallbackClosers: PathCloser[] = [];
     let recovery: Promise<void> | undefined;
     let subscription: BackendSubscription | undefined;
     const scopeActive = (path: string = dir) =>
@@ -1734,46 +1516,46 @@ export class ObservationEngine {
       this.reportError(error);
     };
 
-    const handleFailure = (error: unknown): void => {
-      if (!acceptsTrigger()) return;
-      const mode = session.beginRecovery(error);
-      if (!mode) return;
-      fsw.tree.recursiveRoots.delete(rootKey);
-      if (mode === 'immediate') {
-        recovery = fsw.reconciliation.enqueue(dir, () => establishFallback(error), false);
-      }
-    };
-    const processTrigger = (trigger: NativeTrigger): void => {
-      if (!acceptsTrigger()) return;
-      if (session.isInitializing) {
-        if (trigger.relativePath !== null) {
-          const candidate = resolveRecursiveCandidate(dir, trigger.relativePath);
-          if (candidate && (fsw.isUnwatched(candidate) || this.candidateIgnored(dir, candidate))) {
-            return;
-          }
-        }
-        session.buffer.push(trigger);
-        return;
-      }
-      const coalescePath =
-        trigger.relativePath === null
-          ? dir
-          : (resolveRecursiveCandidate(dir, trigger.relativePath) ?? dir);
-      void this.reconcileBackendTrigger(
-        dir,
-        true,
-        trigger,
-        () => (acceptsTrigger() ? this.reconcileNativeTrigger(dir, wh, trigger) : undefined),
-        () => acceptsTrigger(coalescePath)
-      );
-    };
-
     const result = subscribeRecursiveNative(
       dir,
       fsw.options.persistent,
       {
-        publish: processTrigger,
-        failure: handleFailure,
+        publish: (trigger) => {
+          if (!acceptsTrigger()) return;
+          if (session.isInitializing) {
+            if (trigger.relativePath !== null) {
+              const candidate = resolveRecursiveCandidate(dir, trigger.relativePath);
+              if (
+                candidate &&
+                (fsw.isUnwatched(candidate) || this.candidateIgnored(dir, candidate))
+              ) {
+                return;
+              }
+            }
+            session.buffer.push(trigger);
+            return;
+          }
+          const coalescePath =
+            trigger.relativePath === null
+              ? dir
+              : (resolveRecursiveCandidate(dir, trigger.relativePath) ?? dir);
+          void this.reconcileBackendTrigger(
+            dir,
+            true,
+            trigger,
+            () => (acceptsTrigger() ? this.reconcileNativeTrigger(dir, wh, trigger) : undefined),
+            () => acceptsTrigger(coalescePath)
+          );
+        },
+        failure: (error) => {
+          if (!acceptsTrigger()) return;
+          const mode = session.beginRecovery(error);
+          if (!mode) return;
+          fsw.tree.recursiveRoots.delete(rootKey);
+          if (mode === 'immediate') {
+            recovery = fsw.reconciliation.enqueue(dir, () => establishFallback(error), false);
+          }
+        },
         rawEmitter: (...args) => fsw.emitRaw(...args),
       },
       fsw.lifecycle.abortController.signal
@@ -1789,34 +1571,26 @@ export class ObservationEngine {
       fsw.tree.recursiveRoots.delete(rootKey);
       await subscription?.close();
       if (recovery) await Promise.allSettled([recovery]);
-      await Promise.allSettled(fallbackClosers.map((closer) => closer()));
+      await Promise.allSettled(fallbackClosers.map((c) => c()));
     };
 
     try {
       await this.scanRecursiveTree(dir, initialAdd, wh, depth);
       if (!session.deferredFailure) {
-        const replayOutcome = await session.replayAndGoLive(
+        const enqueueOverflow = (coalesce: boolean) => {
+          const trigger = recoveryTrigger(subscription!.resource);
+          return this.reconcileBackendTrigger(
+            dir,
+            true,
+            trigger,
+            () => (acceptsTrigger() ? this.reconcileNativeTrigger(dir, wh, trigger) : undefined),
+            () => acceptsTrigger(),
+            coalesce
+          );
+        };
+        const outcome = await session.replayAndGoLive(
           () => acceptsTrigger(),
-          async () => {
-            // Collapse to one tree rescan; triggers arriving during it are
-            // buffered again and replayed instead of being discarded.
-            const overflowTrigger: NativeTrigger = {
-              kind: 'native',
-              resource: subscription!.resource,
-              rawEvent: EV.CHANGE,
-              relativePath: null,
-              sequence: Number.MAX_SAFE_INTEGER,
-              observedAt: backendNow(),
-            };
-            await this.reconcileBackendTrigger(
-              dir,
-              true,
-              overflowTrigger,
-              () => this.reconcileNativeTrigger(dir, wh, overflowTrigger),
-              () => acceptsTrigger(),
-              false
-            );
-          },
+          () => enqueueOverflow(false),
           async (trigger) => {
             if (trigger.rawEvent === 'rename' && trigger.relativePath !== null) {
               const candidate = resolveRecursiveCandidate(dir, trigger.relativePath);
@@ -1838,31 +1612,9 @@ export class ObservationEngine {
             );
           }
         );
-        if (replayOutcome.kind === 'deferred-overflow') {
-          const overflowTrigger: NativeTrigger = {
-            kind: 'native',
-            resource: subscription!.resource,
-            rawEvent: EV.CHANGE,
-            relativePath: null,
-            sequence: Number.MAX_SAFE_INTEGER,
-            observedAt: backendNow(),
-          };
-          void this.reconcileBackendTrigger(
-            dir,
-            true,
-            overflowTrigger,
-            () =>
-              acceptsTrigger() ? this.reconcileNativeTrigger(dir, wh, overflowTrigger) : undefined,
-            () => acceptsTrigger(),
-            true
-          );
-        }
+        if (outcome.kind === 'deferred-overflow') void enqueueOverflow(true);
       }
-      if (session.deferredFailure) {
-        // A failure while scanning or replaying enqueued no recovery; there is
-        // no live handle to recover into, so fall back now.
-        await establishFallback(session.deferredFailure.error);
-      }
+      if (session.deferredFailure) await establishFallback(session.deferredFailure.error);
       fsw.tree.clearInitialCreates(dir);
     } catch (error) {
       await close();
@@ -1875,11 +1627,6 @@ export class ObservationEngine {
     return close;
   }
 
-  /**
-   * A recursive root that falls back to per-directory handles already tracks
-   * every subdirectory, so the fallback scan sees none of them as new. Give
-   * each its own subscription; existing entries emit nothing.
-   */
   private async subscribeTrackedDirectories(
     root: string,
     wh: WatchHelper,
@@ -1887,7 +1634,7 @@ export class ObservationEngine {
   ): Promise<void> {
     const fsw = this.fsw;
     const absoluteRoot = sp.resolve(root);
-    const needsSubscription = (path: string): boolean => {
+    const needsSub = (path: string): boolean => {
       const key = logicalPathKey(path);
       return (
         this.isHelperActive(wh, path) &&
@@ -1896,34 +1643,24 @@ export class ObservationEngine {
         (fsw.tree.peekDirectory(sp.dirname(path))?.has(sp.basename(path)) ?? false)
       );
     };
-    const directories = [...fsw.tree.watched.values()]
-      .filter((entry) => isStrictlyInside(absoluteRoot, entry.path))
-      // Keep the root's spelling so events stay relative when the root was.
-      .map((entry) => sp.join(root, sp.relative(absoluteRoot, entry.path)))
-      .filter(needsSubscription)
-      .sort((left, right) => left.length - right.length);
+    const dirs = [...fsw.tree.watched.values()]
+      .filter((e) => isStrictlyInside(absoluteRoot, e.path))
+      .map((e) => sp.join(root, sp.relative(absoluteRoot, e.path)))
+      .filter(needsSub)
+      .sort((a, b) => a.length - b.length);
     let next = 0;
-    const subscribeNext = async (): Promise<void> => {
-      while (next < directories.length) {
-        const directory = directories[next++];
-        if (!needsSubscription(directory)) continue;
-        await this.addPathOnce(
-          directory,
-          false,
-          wh,
-          baseDepth + this.candidateDepth(root, directory)
-        );
+    const worker = async () => {
+      while (next < dirs.length) {
+        const d = dirs[next++];
+        if (needsSub(d))
+          await this.addPathOnce(d, false, wh, baseDepth + this.candidateDepth(root, d));
       }
     };
-    const workers = Math.min(FALLBACK_SUBSCRIBE_CONCURRENCY, directories.length);
-    await Promise.all(Array.from({ length: workers }, subscribeNext));
+    await Promise.all(
+      Array.from({ length: Math.min(FALLBACK_SUBSCRIBE_CONCURRENCY, dirs.length) }, worker)
+    );
   }
 
-  /**
-   * Observe a single child inside `dir` (either a directly watched symlink via
-   * `wh.linkParent`, or a missing root / missing ancestor of `ownerPath`).
-   * Siblings are never scanned.
-   */
   private async watchTargetedChild(
     dir: string,
     stats: Stats,
@@ -1938,46 +1675,20 @@ export class ObservationEngine {
     let active = true;
     let steppedDown = false;
     const isWaitActive = (checkPath: string = targetPath): boolean =>
-      active &&
-      this.isHelperActive(wh, checkPath) &&
-      (wh.linkParent || this.isHelperActive(wh, owner));
-    const rewatchOwner = (): void => {
-      if (isWaitActive(targetPath)) {
-        this.fsw.rewatchMissingPath(owner);
-      }
+      active && this.isOwnedActive(wh, wh.linkParent ? undefined : owner, checkPath);
+    const rewatchOwner = () => {
+      if (isWaitActive(targetPath)) this.fsw.rewatchMissingPath(owner);
     };
-    const removeObserved = (dirPath: string): void => {
+    const removeObserved = (dirPath: string) => {
       if (!isIntermediate && this.fsw.tree.getDirectory(dirPath).has(target)) {
         this.fsw.removePath(dirPath, target);
       }
       rewatchOwner();
     };
-    const matchesTarget = (candidate: string): boolean =>
-      candidate === dir ||
-      (isWindows
-        ? sp.basename(candidate).toLowerCase() === target.toLowerCase()
-        : sp.basename(candidate) === target);
-    const checkDirectoryExists = async (dirPath: string): Promise<boolean> => {
-      try {
-        const linkStats = await lstat(dirPath);
-        const currentStats =
-          linkStats.isSymbolicLink() && this.fsw.options.followSymlinks
-            ? await stat(dirPath)
-            : linkStats;
-        return currentStats.isDirectory();
-      } catch (error) {
-        if (!isMissingError(error)) this.reportError(error);
-        return false;
-      }
-    };
-    const checkIntermediateAncestor = async (initialCheck: boolean): Promise<void> => {
+    const checkIntermediate = async (initialCheck: boolean) => {
       let targetStats: Stats;
       try {
-        const linkStats = await lstat(targetPath);
-        targetStats =
-          linkStats.isSymbolicLink() && this.fsw.options.followSymlinks
-            ? await stat(targetPath)
-            : linkStats;
+        targetStats = await statFollowed(targetPath, this.fsw.options.followSymlinks);
       } catch (error) {
         if (!isMissingError(error)) this.reportError(error);
         return;
@@ -1989,31 +1700,25 @@ export class ObservationEngine {
       ) {
         return;
       }
-      if (initialCheck) {
-        steppedDown = true;
-      } else {
-        rewatchOwner();
-      }
+      if (initialCheck) steppedDown = true;
+      else rewatchOwner();
     };
     const observeDirectory = async (
       dirPath: string,
       currentStats: Stats | undefined,
       trigger: BackendTrigger
-    ): Promise<void> => {
+    ) => {
       if (!isWaitActive(dirPath)) return;
       if (trigger.kind === 'poll' && !currentStats?.isDirectory()) {
         removeObserved(dirPath);
         return;
       }
-      if (trigger.kind === 'native' && !(await checkDirectoryExists(dirPath))) {
+      if (trigger.kind === 'native' && (await this.checkDirStatus(dirPath)) !== 'dir') {
         if (isWaitActive(dirPath)) removeObserved(dirPath);
         return;
       }
-      if (isIntermediate) {
-        await checkIntermediateAncestor(false);
-        return;
-      }
-      await this.readDirectory(dirPath, false, wh, target, dir, depth);
+      if (isIntermediate) await checkIntermediate(false);
+      else await this.readDirectory(dirPath, false, wh, target, dir, depth);
     };
     const reconcile = (
       candidate: string,
@@ -2022,26 +1727,23 @@ export class ObservationEngine {
     ): Promise<void> | undefined => {
       if (!isWaitActive(candidate)) return;
       if (trigger.kind === 'native') {
-        if (matchesTarget(candidate)) {
+        if (candidate === dir || sameName(sp.basename(candidate), target)) {
           if (isIntermediate) {
             return (async () => {
               if (
                 (candidate === dir || trigger.relativePath === null) &&
-                !(await checkDirectoryExists(dir))
+                (await this.checkDirStatus(dir)) !== 'dir'
               ) {
                 if (isWaitActive(dir)) removeObserved(dir);
                 return;
               }
-              await checkIntermediateAncestor(false);
+              await checkIntermediate(false);
             })();
           }
           return this.reconcileNativeTrigger(dir, wh, trigger, targetPath, depth, {
             onRootMissing: rewatchOwner,
           });
         }
-        // A link parent is watched solely for the link's own retarget/removal.
-        // Ignore sibling notifications; only check whether the parent itself vanished
-        // when the OS reports the parent's own name or a nameless event.
         if (wh.linkParent) {
           if (
             trigger.relativePath !== null &&
@@ -2075,34 +1777,27 @@ export class ObservationEngine {
     if (!backendCloser) return;
 
     if (wh.linkParent) {
-      // A directly watched symlink can vanish between subscribing to its target
-      // and subscribing to its parent; check directly without re-entering its queue.
       try {
         await lstat(targetPath);
       } catch (error) {
-        if (isMissingError(error) && isWaitActive(targetPath)) {
-          removeObserved(dir);
-        } else if (!isMissingError(error)) {
-          this.reportError(error);
-        }
+        if (isMissingError(error) && isWaitActive(targetPath)) removeObserved(dir);
+        else if (!isMissingError(error)) this.reportError(error);
       }
     } else if (isIntermediate) {
-      await checkIntermediateAncestor(true);
+      await checkIntermediate(true);
       if (steppedDown) {
         active = false;
         await backendCloser();
         return 'retry-root';
       }
     } else {
-      // The target may have appeared after the caller's failed lstat and
-      // before this subscription existed; nothing would report it.
       const check = recoveryTrigger(sp.resolve(dir));
       await this.fsw.reconciliation.enqueue(
         owner,
         async () => {
-          if (!isWaitActive(targetPath)) return;
-          if (this.fsw.tree.getDirectory(dir).has(target)) return;
-          await reconcile(targetPath, undefined, check);
+          if (isWaitActive(targetPath) && !this.fsw.tree.getDirectory(dir).has(target)) {
+            await reconcile(targetPath, undefined, check);
+          }
         },
         owner
       );
@@ -2120,17 +1815,6 @@ export class ObservationEngine {
     };
   }
 
-  /**
-   * Read directory to add / remove files from `@watched` list and re-read it on change.
-   * @param dir fs path
-   * @param stats
-   * @param initialAdd
-   * @param depth relative to user-supplied path
-   * @param target child path targeted for watch
-   * @param wh Common watch helpers for this path
-   * @param ownerPath requested root owning a climbed missing-path wait
-   * @returns closer for the watcher instance.
-   */
   async handleDirectory(
     dir: string,
     stats: Stats,
@@ -2140,11 +1824,12 @@ export class ObservationEngine {
     wh: WatchHelper,
     ownerPath?: string
   ): Promise<DirectoryWatchOutcome> {
-    if (!this.isHelperActive(wh, dir)) return;
-    const oDepth = this.fsw.options.depth;
+    if (!this.isOwnedActive(wh, ownerPath, dir)) return;
     if (target) {
       this.fsw.tree.getDirectory(dir);
+      const oDepth = this.fsw.options.depth;
       if (oDepth != null && depth > oDepth) return;
+      if (wh.recursiveRoot) return;
       return this.watchTargetedChild(dir, stats, depth, target, wh, ownerPath);
     }
 
@@ -2153,12 +1838,8 @@ export class ObservationEngine {
     if (!(initialAdd && this.fsw.options.ignoreInitial) && !tracked) {
       this.fsw.emitEvent(EV.ADD_DIR, dir, stats);
     }
-
-    // ensure dir is tracked (harmless if redundant)
     parentDir.add(sp.basename(dir));
     this.fsw.tree.getDirectory(dir);
-    // Always retain the directory's identity so a delete-and-recreate that
-    // outpaces its callbacks can be told apart from a content change.
     this.fsw.tree.recordObserved(
       dir,
       stats,
@@ -2168,6 +1849,7 @@ export class ObservationEngine {
       true
     );
 
+    const oDepth = this.fsw.options.depth;
     if (oDepth != null && depth > oDepth) return;
     if (
       this.fsw.options.backendCapabilities.recursive &&
@@ -2183,59 +1865,37 @@ export class ObservationEngine {
       return;
     }
 
-    type BufferedDirectoryTrigger = { path: string; stats?: Stats; trigger: BackendTrigger };
-    const session = new DirectoryInitSession<BufferedDirectoryTrigger>();
+    type BufferedDirTrigger = { path: string; stats?: Stats; trigger: BackendTrigger };
+    const session = new DirectoryInitSession<BufferedDirTrigger>();
     const replayCreates = new Set<string>();
-    // Identities of the files listed while initializing: a re-listing after a
-    // buffer overflow compares with them to report dropped writes.
-    // Polled files report their own writes.
     let listed: ListedFileSnapshots | undefined = !this.fsw.options.backendCapabilities.polling
       ? new ListedFileSnapshots()
       : undefined;
-    // FSEvents can drop the first callbacks after a stream starts while later
-    // ones arrive, so the first live callback also rescans the directory.
     let rescanOnFirstCallback = isMacos;
-    const isActive = (path: string = dir): boolean =>
+    const isActive = (path: string = dir) =>
       session.acceptsTrigger && this.isHelperActive(wh, path);
     const observeDirectory = async (
       dirPath: string,
       currentStats: Stats | undefined,
       trigger: BackendTrigger
-    ): Promise<void> => {
+    ) => {
       if (!isActive(dirPath)) return;
-      if (trigger.kind === 'poll' && !currentStats?.isDirectory()) {
+      if (
+        (trigger.kind === 'poll' && !currentStats?.isDirectory()) ||
+        this.fsw.isIgnored(dirPath)
+      ) {
         this.fsw.removePath(sp.dirname(dirPath), sp.basename(dirPath), true);
         return;
       }
-      if (this.fsw.isIgnored(dirPath)) {
-        this.fsw.removePath(sp.dirname(dirPath), sp.basename(dirPath), true);
-        return;
-      }
-
       if (trigger.kind === 'native') {
-        let observedStats: Stats;
-        try {
-          const linkStats = await lstat(dirPath);
-          observedStats =
-            linkStats.isSymbolicLink() && this.fsw.options.followSymlinks
-              ? await stat(dirPath)
-              : linkStats;
-        } catch (error) {
-          if (isMissingError(error)) {
-            this.fsw.removePath(sp.dirname(dirPath), sp.basename(dirPath), true);
-          } else {
-            this.reportError(error);
-          }
-          return;
-        }
-
-        if (!observedStats.isDirectory()) {
+        const status = await this.checkDirStatus(dirPath);
+        if (status === 'error') return;
+        if (status !== 'dir') {
           this.fsw.removePath(sp.dirname(dirPath), sp.basename(dirPath), true);
-          await this.addPathOnce(dirPath, false, wh, depth);
+          if (status === 'non-dir') await this.addPathOnce(dirPath, false, wh, depth);
           return;
         }
       }
-
       await this.readDirectory(
         dirPath,
         false,
@@ -2246,39 +1906,34 @@ export class ObservationEngine {
         session.isInitializing ? listed : undefined
       );
     };
-    const reconcile = (
-      candidate: string,
-      currentStats: Stats | undefined,
-      trigger: BackendTrigger
-    ): Promise<void> | undefined => {
-      if (!isActive(candidate)) return;
-      if (session.isInitializing) {
-        if (
-          candidate !== dir &&
-          (this.fsw.isUnwatched(candidate) || this.candidateIgnored(dir, candidate))
-        ) {
-          return;
-        }
-        session.buffer.push({ path: candidate, stats: currentStats, trigger });
-        return;
-      }
-      if (trigger.kind === 'native') {
-        if (rescanOnFirstCallback) {
-          rescanOnFirstCallback = false;
-          return (async () => {
-            await this.reconcileNativeTrigger(dir, wh, trigger, candidate, depth);
-            await observeDirectory(dir, undefined, trigger);
-          })();
-        }
-        return this.reconcileNativeTrigger(dir, wh, trigger, candidate, depth);
-      }
-      return observeDirectory(dir, currentStats, trigger);
-    };
 
     const rootParentCloser = depth === 0 ? this.watchRootParent(dir, wh) : undefined;
     let closer = this.subscribePath(
       dir,
-      reconcile,
+      (candidate, currentStats, trigger) => {
+        if (!isActive(candidate)) return;
+        if (session.isInitializing) {
+          if (
+            candidate !== dir &&
+            (this.fsw.isUnwatched(candidate) || this.candidateIgnored(dir, candidate))
+          ) {
+            return;
+          }
+          session.buffer.push({ path: candidate, stats: currentStats, trigger });
+          return;
+        }
+        if (trigger.kind === 'native') {
+          if (rescanOnFirstCallback) {
+            rescanOnFirstCallback = false;
+            return (async () => {
+              await this.reconcileNativeTrigger(dir, wh, trigger, candidate, depth);
+              await observeDirectory(dir, undefined, trigger);
+            })();
+          }
+          return this.reconcileNativeTrigger(dir, wh, trigger, candidate, depth);
+        }
+        return observeDirectory(dir, currentStats, trigger);
+      },
       stats.isDirectory() ? stats : undefined,
       true,
       dir
@@ -2288,11 +1943,7 @@ export class ObservationEngine {
       await this.readDirectory(dir, initialAdd, wh, undefined, dir, depth, listed);
       const replayOutcome = await session.replayAndGoLive(
         () => !this.fsw.closed && isActive(dir),
-        async (overflow) => {
-          // Triggers arriving during the bulk rescan are buffered again and
-          // replayed after it instead of being discarded with this overflow.
-          await observeDirectory(dir, overflow.stats, overflow.trigger);
-        },
+        (overflow) => observeDirectory(dir, overflow.stats, overflow.trigger),
         async (event) => {
           if (
             event.trigger.kind === 'native' &&
@@ -2307,12 +1958,10 @@ export class ObservationEngine {
             dir,
             true,
             event.trigger,
-            () => {
-              if (event.trigger.kind === 'native') {
-                return this.reconcileNativeTrigger(dir, wh, event.trigger, event.path, depth);
-              }
-              return observeDirectory(dir, event.stats, event.trigger);
-            },
+            () =>
+              event.trigger.kind === 'native'
+                ? this.reconcileNativeTrigger(dir, wh, event.trigger, event.path, depth)
+                : observeDirectory(dir, event.stats, event.trigger),
             () => isActive(event.path),
             false
           );
@@ -2335,36 +1984,30 @@ export class ObservationEngine {
       replayCreates.forEach((path) => this.fsw.tree.clearInitialCreate(path));
     }
 
+    const combined = composeClosers(closer, rootParentCloser);
     if (!this.isHelperActive(wh, dir)) {
       session.close();
-      if (closer) await closer();
-      if (rootParentCloser) await rootParentCloser();
+      if (combined) await combined();
       return;
     }
-    if (closer || rootParentCloser) {
-      const backendClosers = [closer, rootParentCloser].filter(
-        (candidate): candidate is () => void | Promise<void> => candidate !== undefined
-      );
-      closer = async () => {
-        if (!session.close()) return;
-        await Promise.allSettled(backendClosers.map((backendCloser) => backendCloser()));
-      };
-    }
-    return closer;
+    if (!combined) return;
+    return () => {
+      if (!session.close()) return;
+      return combined();
+    };
   }
 
-  /** Observe a directly watched symlink through its parent, filtered to the link's name. */
   private async watchLinkParent(
     wh: WatchHelper,
     initialAdd: boolean,
     depth: number
-  ): Promise<(() => void | Promise<void>) | undefined> {
+  ): Promise<PathCloser | undefined> {
     const parent = sp.dirname(wh.watchPath);
     const parentStats = await stat(parent);
     const parentHelper = this.fsw.createHelper(parent);
     parentHelper.pathGeneration = wh.pathGeneration;
     parentHelper.linkParent = true;
-    const closer = await this.handleDirectory(
+    const outcome = await this.handleDirectory(
       parent,
       parentStats,
       initialAdd,
@@ -2372,18 +2015,9 @@ export class ObservationEngine {
       sp.basename(wh.watchPath),
       parentHelper
     );
-    return typeof closer === 'function' ? closer : undefined;
+    return typeof outcome === 'function' ? outcome : undefined;
   }
 
-  /**
-   * Handle added file, directory, or glob pattern.
-   * Delegates call to handleFile / handleDirectory after checks.
-   * @param path to file or ir
-   * @param initialAdd was the file added at watch instantiation?
-   * @param priorWh depth relative to user-supplied path
-   * @param depth Child path actually targeted for watch
-   * @param target Child path actually targeted for watch
-   */
   async addRoot(
     path: string,
     initialAdd: boolean,
@@ -2393,8 +2027,8 @@ export class ObservationEngine {
     const requestedRoot = target ? sp.join(path, target) : path;
     let candidate = path;
     let childTarget = target;
-    const generation = this.fsw.lifecycle.generation;
     let retries = 0;
+    const generation = this.fsw.lifecycle.generation;
     while (this.fsw.lifecycle.isActive(generation)) {
       const outcome = await this.addPathOnce(
         candidate,
@@ -2428,34 +2062,21 @@ export class ObservationEngine {
     pathGeneration?: number,
     ownerPath?: string
   ): Promise<AddPathOutcome> {
-    if (this.fsw.isIgnored(path) || this.fsw.closed) {
-      return 'complete';
-    }
-
+    if (this.fsw.isIgnored(path) || this.fsw.closed) return 'complete';
     const wh = priorWh ? priorWh.fork(path) : this.fsw.createHelper(path);
     if (!priorWh && pathGeneration !== undefined) wh.pathGeneration = pathGeneration;
+    if (!this.isOwnedActive(wh, ownerPath)) return 'complete';
 
-    if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
-      return 'complete';
-    }
-
-    // evaluate what is at the path we're being asked to watch
     try {
       let linkStats = await lstat(wh.watchPath);
-      if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
+      if (!this.isOwnedActive(wh, ownerPath) || this.fsw.isIgnored(wh.watchPath, linkStats)) {
         return 'complete';
       }
-      if (this.fsw.isIgnored(wh.watchPath, linkStats)) {
-        return 'complete';
-      }
-
       const follow = this.fsw.options.followSymlinks;
       let linkTarget: string | undefined;
       if (!follow && linkStats.isSymbolicLink()) {
         const result = await readLinkOrReplacement(wh.watchPath);
-        if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
-          return 'complete';
-        }
+        if (!this.isOwnedActive(wh, ownerPath)) return 'complete';
         if (typeof result === 'string') linkTarget = result;
         else {
           linkStats = result;
@@ -2467,27 +2088,21 @@ export class ObservationEngine {
       const followedTarget = isSymbolicLink && follow ? await fsrealpath(path) : undefined;
       if (
         followedTarget !== undefined &&
-        (!this.isHelperActive(wh) ||
-          (ownerPath && !this.isHelperActive(wh, ownerPath)) ||
-          this.fsw.isIgnored(wh.watchPath, stats))
+        (!this.isOwnedActive(wh, ownerPath) || this.fsw.isIgnored(wh.watchPath, stats))
       ) {
         return 'complete';
       }
-      if (target !== undefined && !stats.isDirectory()) {
-        return 'watch-parent';
-      }
-      let closer;
+      if (target !== undefined && !stats.isDirectory()) return 'watch-parent';
+
+      let closer: PathCloser | undefined;
       if (stats.isDirectory()) {
         const absPath = logicalPathKey(path);
-        const ancestryPath = followedTarget ?? (follow ? await fsrealpath(path) : path);
         const targetPath = followedTarget ?? path;
-        const targetKey = logicalPathKey(ancestryPath);
-        if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
-          return 'complete';
-        }
-        // Explicit user-requested symlink roots and 1st-hop discovered symlinks
-        // cannot amplify exponentially; only chained symlinks are bounded against DAG bombs.
-        const expandsChainedSymlinkDir =
+        const targetKey = logicalPathKey(
+          followedTarget ?? (follow ? await fsrealpath(path) : path)
+        );
+        if (!this.isOwnedActive(wh, ownerPath)) return 'complete';
+        const expandsChained =
           isSymbolicLink &&
           priorWh !== undefined &&
           wh.symlinkDepth > 0 &&
@@ -2496,11 +2111,10 @@ export class ObservationEngine {
         if (
           isSymbolicLink &&
           (wh.realpathAncestry.has(targetKey) ||
-            (expandsChainedSymlinkDir &&
+            (expandsChained &&
               !this.fsw.tree.canFollowSymlinkTarget(targetKey, absPath, wh.symlinkDepth)))
         ) {
-          const parent = this.fsw.tree.getDirectory(sp.dirname(wh.watchPath));
-          parent.add(sp.basename(wh.watchPath));
+          this.fsw.tree.getDirectory(sp.dirname(wh.watchPath)).add(sp.basename(wh.watchPath));
           this.fsw.tree.getDirectory(wh.watchPath);
           this.fsw.tree.symlinkPaths.set(absPath, targetPath);
           this.fsw.tree.recordObserved(
@@ -2516,16 +2130,12 @@ export class ObservationEngine {
           return 'complete';
         }
         wh.realpathAncestry.add(targetKey);
-        if (wh.recursiveRoot && isSymbolicLink) {
-          wh.recursiveRoot = undefined;
-        }
         if (isSymbolicLink) {
+          if (wh.recursiveRoot) wh.recursiveRoot = undefined;
           wh.recursiveDisabled = true;
           if (priorWh !== undefined) wh.symlinkDepth += 1;
         }
-        if (expandsChainedSymlinkDir) {
-          this.fsw.tree.registerFollowedSymlinkTarget(targetKey, absPath);
-        }
+        if (expandsChained) this.fsw.tree.registerFollowedSymlinkTarget(targetKey, absPath);
         let dirOutcome: DirectoryWatchOutcome;
         try {
           dirOutcome = await this.handleDirectory(
@@ -2538,42 +2148,29 @@ export class ObservationEngine {
             ownerPath
           );
         } catch (error) {
-          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          if (expandsChained) this.fsw.tree.unregisterFollowedSymlink(absPath);
           throw error;
         }
         if (dirOutcome === 'retry-root') {
-          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          if (expandsChained) this.fsw.tree.unregisterFollowedSymlink(absPath);
           return 'retry-root';
         }
         closer = dirOutcome;
-        if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
-          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+        if (!this.isOwnedActive(wh, ownerPath)) {
+          if (expandsChained) this.fsw.tree.unregisterFollowedSymlink(absPath);
           if (closer) await closer();
           return 'complete';
         }
-        // Only keep climbing when the directory actually vanished before it
-        // could be subscribed; an existing unreadable/unwatchable directory
-        // must stop instead of bouncing back via an intermediate ancestor.
         if (target && !closer) {
-          if (expandsChainedSymlinkDir) this.fsw.tree.unregisterFollowedSymlink(absPath);
+          if (expandsChained) this.fsw.tree.unregisterFollowedSymlink(absPath);
           try {
-            const currentStats = await lstat(wh.watchPath);
-            const effectiveStats =
-              currentStats.isSymbolicLink() && follow ? await stat(wh.watchPath) : currentStats;
-            if (effectiveStats.isDirectory()) return 'complete';
+            if ((await statFollowed(wh.watchPath, follow)).isDirectory()) return 'complete';
           } catch (error) {
             if (!isMissingError(error)) return 'complete';
           }
           return 'watch-parent';
         }
-        // Preserve this symlink's target path before subscribing to its parent so
-        // an immediate parent callback cannot misclassify setup as a retarget.
-        if (isSymbolicLink) {
-          this.fsw.tree.symlinkPaths.set(absPath, targetPath);
-        }
-        // The directory handle follows the link, so only the link's own parent
-        // reports a retarget. watchRootParent covers per-directory Windows, and an
-        // unreadable parent cannot be watched but must not fail the directory.
+        if (isSymbolicLink) this.fsw.tree.symlinkPaths.set(absPath, targetPath);
         const { polling, perDirectory } = this.fsw.options.backendCapabilities;
         if (
           isSymbolicLink &&
@@ -2583,52 +2180,11 @@ export class ObservationEngine {
           !(isWindows && perDirectory) &&
           (await isReadable(sp.dirname(wh.watchPath)))
         ) {
-          const directoryCloser = closer;
-          const parentCloser = await this.watchLinkParent(wh, initialAdd, depth);
-          closer = async () => {
-            await Promise.allSettled([directoryCloser?.(), parentCloser?.()]);
-          };
+          closer = composeClosers(closer, await this.watchLinkParent(wh, initialAdd, depth));
         }
-      } else if (linkTarget !== undefined) {
-        const retainsNativeFact =
-          !this.fsw.options.backendCapabilities.polling && !wh.recursiveRoot && !priorWh;
-        const fileCloser = this.handleFile(
-          wh.watchPath,
-          stats,
-          initialAdd,
-          !wh.recursiveRoot,
-          wh.observationTrigger,
-          initialAdd && Boolean(wh.recursiveRoot),
-          retainsNativeFact,
-          wh,
-          depth
-        );
-        this.fsw.tree.symlinkPaths.set(logicalPathKey(path), linkTarget);
-        if (wh.recursiveRoot) {
-          return 'complete';
-        }
-        const parentCloser = await this.watchLinkParent(wh, initialAdd, depth);
-        const deletionCloser = this.watchSymlinkDeletion(wh.watchPath);
-        if (!this.isHelperActive(wh)) {
-          if (fileCloser) await fileCloser();
-          if (parentCloser) await parentCloser();
-          if (deletionCloser) deletionCloser();
-          return 'complete';
-        }
-        closer = async () => {
-          await Promise.allSettled(
-            [fileCloser, parentCloser, deletionCloser]
-              .filter(
-                (candidate): candidate is () => void | Promise<void> => candidate !== undefined
-              )
-              .map((backendCloser) => backendCloser())
-          );
-        };
       } else {
-        if (followedTarget) {
-          this.fsw.tree.symlinkPaths.set(logicalPathKey(path), followedTarget);
-        }
-        const retainsNativeFact =
+        if (followedTarget) this.fsw.tree.symlinkPaths.set(logicalPathKey(path), followedTarget);
+        const retainsFact =
           !this.fsw.options.backendCapabilities.polling && !wh.recursiveRoot && !priorWh;
         const fileCloser = this.handleFile(
           wh.watchPath,
@@ -2637,43 +2193,51 @@ export class ObservationEngine {
           !wh.recursiveRoot,
           wh.observationTrigger,
           initialAdd && Boolean(wh.recursiveRoot),
-          retainsNativeFact,
+          retainsFact,
           wh,
           depth
         );
-        const targetPath = followedTarget ?? (retainsNativeFact ? wh.watchPath : undefined);
-        // fs.watch cannot open sockets, FIFOs or devices on macOS (UNKNOWN), so
-        // only regular files get the exact fallback; the parent still covers them.
-        const targetCloser = targetPath
-          ? this.subscribeMappedFile(wh.watchPath, targetPath, wh, depth, isMacos && stats.isFile())
-          : undefined;
-        let parentCloser: (() => void | Promise<void>) | undefined;
-        if (retainsNativeFact && followedTarget) {
-          parentCloser = await this.watchLinkParent(wh, initialAdd, depth);
+        if (linkTarget !== undefined) {
+          this.fsw.tree.symlinkPaths.set(logicalPathKey(path), linkTarget);
+          if (wh.recursiveRoot) return 'complete';
+          closer = composeClosers(
+            fileCloser,
+            await this.watchLinkParent(wh, initialAdd, depth),
+            this.watchSymlinkDeletion(wh.watchPath)
+          );
+          if (!this.isHelperActive(wh)) {
+            if (closer) await closer();
+            return 'complete';
+          }
+        } else {
+          const targetPath = followedTarget ?? (retainsFact ? wh.watchPath : undefined);
+          closer = composeClosers(
+            fileCloser,
+            targetPath
+              ? this.subscribeMappedFile(
+                  wh.watchPath,
+                  targetPath,
+                  wh,
+                  depth,
+                  isMacos && stats.isFile()
+                )
+              : undefined,
+            retainsFact && followedTarget
+              ? await this.watchLinkParent(wh, initialAdd, depth)
+              : undefined
+          );
         }
-        const fileClosers = [fileCloser, targetCloser, parentCloser].filter(
-          (candidate): candidate is () => void | Promise<void> => candidate !== undefined
-        );
-        closer =
-          fileClosers.length === 0
-            ? undefined
-            : async () => {
-                await Promise.allSettled(fileClosers.map((fileCloser) => fileCloser()));
-              };
       }
-      if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
+
+      if (!this.isOwnedActive(wh, ownerPath)) {
         if (closer) await closer();
         return 'complete';
       }
-      // A wait for a missing root belongs to that requested root, even after
-      // climbing multiple missing ancestors, so unwatch() always closes it.
-      const closerKey = ownerPath ?? (target ? sp.join(path, target) : path);
-      if (closer) this.fsw.addPathCloser(closerKey, closer);
+      if (closer)
+        this.fsw.addPathCloser(ownerPath ?? (target ? sp.join(path, target) : path), closer);
       return 'complete';
     } catch (error) {
-      if (!this.isHelperActive(wh) || (ownerPath && !this.isHelperActive(wh, ownerPath))) {
-        return 'complete';
-      }
+      if (!this.isOwnedActive(wh, ownerPath)) return 'complete';
       this.fsw.handleError(error);
       return 'watch-parent';
     }

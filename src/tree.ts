@@ -19,13 +19,10 @@ import {
 export type LifecycleState = 'OPEN' | 'CLOSING' | 'CLOSED';
 export type Closer = () => void | Promise<void>;
 
-/**
- * Owns every asynchronous task and backend subscription created by one public
- * watcher. It deliberately knows nothing about paths, events, or backends.
- */
+/** Owns every asynchronous task and backend subscription for one public watcher. */
 export class LifecycleScope {
   state: LifecycleState = 'OPEN';
-  generation: number = 0;
+  generation = 0;
   readonly abortController: AbortController = new AbortController();
   readonly tasks: Set<Promise<unknown>> = new Set();
   readonly closers: Map<string, Closer[]> = new Map();
@@ -69,23 +66,21 @@ export class LifecycleScope {
     this.generation += 1;
     this.abortController.abort();
     const closing: Promise<void>[] = [];
-    this.closers.forEach((closers) => {
-      closers.forEach((closer) => {
+    for (const list of this.closers.values()) {
+      for (const closer of list) {
         try {
           closing.push(Promise.resolve(closer()));
         } catch (error) {
           closing.push(Promise.reject(error));
         }
-      });
-    });
+      }
+    }
     this.closers.clear();
     return closing;
   }
 
   async drain(): Promise<void> {
-    while (this.tasks.size > 0) {
-      await Promise.allSettled([...this.tasks]);
-    }
+    while (this.tasks.size > 0) await Promise.allSettled([...this.tasks]);
   }
 
   finishClose(): void {
@@ -93,13 +88,10 @@ export class LifecycleScope {
   }
 }
 
-function IGNORE_RECONCILIATION_ERROR(): void {}
-
 export function resolveRecursiveCandidate(root: string, relativePath: string): string | undefined {
   if (sp.isAbsolute(relativePath)) return;
   const absoluteRoot = sp.resolve(root);
-  const absoluteCandidate = sp.resolve(absoluteRoot, relativePath);
-  if (!isSameOrInside(absoluteRoot, absoluteCandidate)) return;
+  if (!isSameOrInside(absoluteRoot, sp.resolve(absoluteRoot, relativePath))) return;
   return sp.join(root, relativePath);
 }
 
@@ -135,33 +127,26 @@ export class ReconciliationQueue {
     }
 
     const generation = this.lifecycle.generation;
-    const reconciliation: PendingReconciliation = {
-      promise: Promise.resolve(),
-      work,
-      replay: false,
-    };
+    const rec: PendingReconciliation = { promise: Promise.resolve(), work, replay: false };
     const previous = this.queues.get(key) ?? Promise.resolve();
     const task = previous
-      .catch(IGNORE_RECONCILIATION_ERROR)
+      .catch(() => {})
       .then(async () => {
         do {
-          const currentWork = reconciliation.work;
-          reconciliation.replay = false;
+          const currentWork = rec.work;
+          rec.replay = false;
           if (!this.lifecycle.isActive(generation)) return;
           await currentWork();
-        } while (reconciliation.replay);
+        } while (rec.replay);
       })
       .finally(() => {
         if (this.queues.get(key) === task) this.queues.delete(key);
-        if (pendingKey && this.pending.get(pendingKey) === reconciliation) {
-          this.pending.delete(pendingKey);
-        }
+        if (pendingKey && this.pending.get(pendingKey) === rec) this.pending.delete(pendingKey);
       });
     this.queues.set(key, task);
-    const tracked = this.lifecycle.track(task);
-    reconciliation.promise = tracked;
-    if (pendingKey) this.pending.set(pendingKey, reconciliation);
-    return tracked;
+    rec.promise = this.lifecycle.track(task);
+    if (pendingKey) this.pending.set(pendingKey, rec);
+    return rec.promise;
   }
 
   forgetPending(predicate: (scope: string, candidate: string) => boolean): void {
@@ -177,10 +162,9 @@ export class ReconciliationQueue {
   }
 }
 
-const CURRENT = '.';
-const PARENT = '..';
 const RECURSIVE_CREATE_BURST_WINDOW = 25;
 const RECURSIVE_WRITE_BURST_WINDOW = 10;
+const MAX_SYMLINK_TARGET_ALIASES = 4;
 
 export type ObservedPathFact = {
   size: number;
@@ -205,22 +189,18 @@ const INITIAL_OBSERVATION_FACT: ObservedPathFact = Object.freeze({
 });
 
 function statKind(stats: Stats): ObservedPathFact['kind'] {
-  return stats.isSymbolicLink()
-    ? 'symlink'
-    : stats.isDirectory()
-      ? 'directory'
-      : stats.isFile()
-        ? 'file'
-        : 'other';
+  if (stats.isSymbolicLink()) return 'symlink';
+  if (stats.isDirectory()) return 'directory';
+  return stats.isFile() ? 'file' : 'other';
 }
 
 function sameStatFact(fact: ObservedPathFact | undefined, stats: Stats): boolean {
-  const current = statIdentity(stats);
+  const cur = statIdentity(stats);
   return (
-    fact?.size === current.size &&
-    fact.mtimeMs === current.mtimeMs &&
-    fact.ino === current.ino &&
-    fact.mode === current.mode &&
+    fact?.size === cur.size &&
+    fact.mtimeMs === cur.mtimeMs &&
+    fact.ino === cur.ino &&
+    fact.mode === cur.mode &&
     fact.kind === statKind(stats)
   );
 }
@@ -240,9 +220,8 @@ function withinWindow(
 /** A directory membership snapshot owned by one public watcher. */
 export class DirEntry {
   path: Path;
-  /** The directory as first referred to, which may be relative like the watched path. */
   readonly spelled: Path;
-  private readonly items: Set<Path> = new Set();
+  private readonly items = new Set<Path>();
 
   constructor(dir: Path, spelled: Path = dir) {
     this.path = dir;
@@ -250,12 +229,9 @@ export class DirEntry {
   }
 
   add(item: string): void {
-    // A filesystem root's basename is '' and its dirname is itself; listing ''
-    // would make the root its own child and unlink everything after a scan.
-    if (item !== CURRENT && item !== PARENT && item !== '') this.items.add(item);
+    if (item !== '.' && item !== '..' && item !== '') this.items.add(item);
   }
 
-  /** Returns true when removing `item` left the directory empty. */
   remove(item: string): boolean {
     return this.items.delete(item) && this.items.size === 0;
   }
@@ -274,21 +250,15 @@ export class DirEntry {
   }
 }
 
-const MAX_SYMLINK_TARGET_ALIASES = 4;
-
-/**
- * Per-watcher filesystem truth. Backends never mutate this object directly;
- * scanner and reconciliation stages commit observations through it.
- */
+/** Per-watcher filesystem truth. */
 export class TreeState {
   readonly watched: Map<string, DirEntry> = new Map();
   readonly observed: Map<string, ObservedPathFact> = new Map();
   readonly symlinkPaths: Map<Path, string> = new Map();
-  /** Transient guard preventing concurrent scans from following the same symlink twice. */
   readonly resolvingSymlinks: Set<Path> = new Set();
   readonly recursiveRoots: Set<string> = new Set();
-  private readonly followedSymlinkTargets: Map<string, Set<string>> = new Map();
-  private readonly followedSymlinkTargetByPath: Map<string, string> = new Map();
+  private readonly followedSymlinkTargets = new Map<string, Set<string>>();
+  private readonly followedSymlinkTargetByPath = new Map<string, string>();
   private readonly observesNative: () => boolean;
 
   constructor(observesNative: () => boolean) {
@@ -306,7 +276,6 @@ export class TreeState {
     return entry;
   }
 
-  /** Looks up a directory entry without creating one. */
   peekDirectory(directory: string): DirEntry | undefined {
     return this.watched.get(logicalPathKey(sp.resolve(directory)));
   }
@@ -319,8 +288,7 @@ export class TreeState {
     initialRecursive = false,
     retainWithoutTrigger = false
   ): void {
-    if (!this.observesNative()) return;
-    if (!trigger && !initialRecursive && !retainWithoutTrigger) return;
+    if (!this.observesNative() || (!trigger && !initialRecursive && !retainWithoutTrigger)) return;
     const { size, mtimeMs, ino, mode } = statIdentity(stats);
     this.observed.set(logicalPathKey(path), {
       size,
@@ -364,11 +332,10 @@ export class TreeState {
   clearInitialCreates(root: Path): void {
     const rootKey = logicalPathKey(root);
     for (const [path, fact] of this.observed) {
-      if (isSameOrInside(rootKey, path) && fact.initialRecursive) fact.initialRecursive = false;
+      if (fact.initialRecursive && isSameOrInside(rootKey, path)) fact.initialRecursive = false;
     }
   }
 
-  /** True when a tracked directory path now names a different directory inode. */
   replacedSinceObserved(path: Path, stats: Stats): boolean {
     const previous = this.observed.get(logicalPathKey(path));
     const { ino } = statIdentity(stats);
@@ -381,12 +348,10 @@ export class TreeState {
     );
   }
 
-  /** True when `stats` matches the last recorded fact for `path`. */
   matchesObserved(path: Path, stats: Stats): boolean {
     return sameStatFact(this.observed.get(logicalPathKey(path)), stats);
   }
 
-  /** True when `stats` no longer matches a recorded fact of the same kind. */
   changedSinceObserved(path: Path, stats: Stats): boolean {
     const previous = this.observed.get(logicalPathKey(path));
     return (
@@ -395,50 +360,41 @@ export class TreeState {
   }
 
   isDuplicateObservation(path: Path, stats: Stats, trigger: NativeTrigger): boolean {
-    const previous = this.observed.get(logicalPathKey(path));
-    const sameFact = sameStatFact(previous, stats);
-    // Burst windows only collapse callbacks that confirm the fact already
-    // published. A different fact is a write that landed after that stat.
+    const prev = this.observed.get(logicalPathKey(path));
+    const sameFact = sameStatFact(prev, stats);
     const duplicateCreate =
       sameFact &&
-      previous?.transition === 'add' &&
-      previous?.relativePath === trigger.relativePath &&
-      previous.rawEvent === 'rename' &&
+      prev?.transition === 'add' &&
+      prev.relativePath === trigger.relativePath &&
+      prev.rawEvent === 'rename' &&
       trigger.rawEvent === 'change' &&
-      withinWindow(previous, trigger, RECURSIVE_CREATE_BURST_WINDOW);
+      withinWindow(prev, trigger, RECURSIVE_CREATE_BURST_WINDOW);
     const duplicateUnchanged =
       sameFact &&
       stats.isFile() &&
-      !previous?.initialRecursive &&
-      (previous?.transition === 'add' || trigger.relativePath === null);
+      !prev?.initialRecursive &&
+      (prev?.transition === 'add' || trigger.relativePath === null);
     const duplicateWrite =
       sameFact &&
-      previous?.transition === 'change' &&
-      previous.relativePath === trigger.relativePath &&
-      withinWindow(previous, trigger, RECURSIVE_WRITE_BURST_WINDOW) &&
-      previous.rawEvent === trigger.rawEvent;
+      prev?.transition === 'change' &&
+      prev.relativePath === trigger.relativePath &&
+      withinWindow(prev, trigger, RECURSIVE_WRITE_BURST_WINDOW) &&
+      prev.rawEvent === trigger.rawEvent;
     const duplicate = duplicateUnchanged || duplicateCreate || duplicateWrite;
     const transition = duplicateWrite
       ? undefined
       : duplicateUnchanged
-        ? previous?.transition
+        ? prev?.transition
         : 'change';
     this.recordObserved(path, stats, transition, trigger);
     return duplicate;
   }
 
-  /**
-   * Bounds chained symlink expansions (`symlinkDepth >= 1`) into the same
-   * canonical directory target so acyclic symlink DAGs stay linear in real
-   * directories without suppressing explicit roots, 1st-hop aliases, or
-   * small legitimate nested aliases (e.g. monorepo workspace links).
-   */
   canFollowSymlinkTarget(targetKey: string, logicalKey: string, symlinkDepth: number): boolean {
     if (symlinkDepth <= 0) return true;
     const aliases = this.followedSymlinkTargets.get(targetKey);
     if (!aliases || aliases.has(logicalKey)) return true;
-    const limit = symlinkDepth === 1 ? MAX_SYMLINK_TARGET_ALIASES : 1;
-    return aliases.size < limit;
+    return aliases.size < (symlinkDepth === 1 ? MAX_SYMLINK_TARGET_ALIASES : 1);
   }
 
   registerFollowedSymlinkTarget(targetKey: string, logicalKey: string): void {
@@ -463,21 +419,16 @@ export class TreeState {
     }
   }
 
-  /** Atomically clears all symlink tracking state for one logical path. */
   deleteSymlink(logicalKey: string): void {
     this.symlinkPaths.delete(logicalKey);
     this.resolvingSymlinks.delete(logicalKey);
     this.unregisterFollowedSymlink(logicalKey);
   }
 
-  /** Atomically clears all symlink tracking state matching `predicate`. */
   deleteSymlinksWhere(predicate: (logicalKey: string) => boolean): void {
-    for (const key of this.symlinkPaths.keys()) {
-      if (predicate(key)) this.symlinkPaths.delete(key);
-    }
-    for (const key of this.resolvingSymlinks) {
+    for (const key of this.symlinkPaths.keys()) if (predicate(key)) this.symlinkPaths.delete(key);
+    for (const key of this.resolvingSymlinks)
       if (predicate(key)) this.resolvingSymlinks.delete(key);
-    }
     for (const key of [...this.followedSymlinkTargetByPath.keys()]) {
       if (predicate(key)) this.unregisterFollowedSymlink(key);
     }
@@ -500,10 +451,6 @@ export type ScanStreamOptions = Partial<ReaddirpOptions> & {
   preFilter?: (entry: EntryInfo) => boolean;
 };
 
-/**
- * The private port used by filesystem orchestration. It prevents a backend or
- * scanner from depending on EventEmitter or the public FSWatcher API.
- */
 export interface WatcherContext {
   readonly closed: boolean;
   readonly options: FSWInstanceOptions;
