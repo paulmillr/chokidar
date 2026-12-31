@@ -388,6 +388,15 @@ export function registerV6Tests(context: TestHarness): void {
       equal(Object.isFrozen(matcher), false);
     });
 
+    it('should treat a null awaitWriteFinish as disabled', () => {
+      const watcher = new chokidar.FSWatcher({
+        awaitWriteFinish: null as unknown as chokidar.ChokidarOptions['awaitWriteFinish'],
+      });
+      WATCHERS.push(watcher);
+
+      equal(watcher.options.awaitWriteFinish, false);
+    });
+
     it('should clone global and sticky regex matchers', () => {
       const matcher = /.*ignored\.txt$/gy;
       matcher.lastIndex = 3;
