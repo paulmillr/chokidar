@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
 import * as sp from 'node:path';
 import {
   EVENTS,
@@ -322,6 +322,7 @@ export class EventPolicy {
     const awf = this.context.options.awaitWriteFinish;
     if (typeof awf !== 'object') return;
     const pollInterval = awf.pollInterval;
+    const inspectPath = this.context.options.followSymlinks ? stat : lstat;
     let timeoutHandler: SchedulerTimer | undefined;
     let fullPath = path;
     if (this.context.options.cwd && !sp.isAbsolute(path)) {
@@ -346,7 +347,7 @@ export class EventPolicy {
       const task = (async () => {
         let current: Stats;
         try {
-          current = await stat(fullPath);
+          current = await inspectPath(fullPath);
         } catch (error) {
           if (!isCurrent()) return;
           if (isMissingError(error)) {
