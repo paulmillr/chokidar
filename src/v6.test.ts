@@ -710,6 +710,39 @@ export function registerV6Tests(context: TestHarness): void {
       equal(scheduler.activeCount, 0);
     });
 
+    it('should poll symlinks themselves during awaitWriteFinish when not following them', async () => {
+      if (isWindows || isIBMi) return;
+      await mkdir(context.currentDir, { recursive: true });
+      const target = dpath('target.txt');
+      const link = dpath('link');
+      const dangling = dpath('dangling');
+      await write(target, 'data');
+      await symlink(target, link);
+      await symlink(dpath('missing'), dangling);
+      const scheduler = new VirtualScheduler();
+      const watcher = new chokidar.FSWatcher(
+        {
+          followSymlinks: false,
+          awaitWriteFinish: { pollInterval: 10, stabilityThreshold: 10 },
+        },
+        scheduler
+      );
+      WATCHERS.push(watcher);
+      internals(watcher).readyEmitted = true;
+      const spy = createSpy<EmitArgs, void>();
+      watcher.on(EV.ADD, spy);
+
+      await internals(watcher).emitEvent(EV.ADD, link);
+      await internals(watcher).emitEvent(EV.ADD, dangling);
+      scheduler.advanceBy(10);
+      await internals(watcher).drainTasks();
+
+      equal(spy.calls.length, 2);
+      ok(calledWith(spy, [link]));
+      ok(calledWith(spy, [dangling]));
+      for (const [, stats] of spy.calls) ok(stats?.isSymbolicLink());
+    });
+
     it('should ignore permission errors during awaitWriteFinish', async () => {
       if (isWindows || process.getuid?.() === 0) return;
       const directory = dpath('restricted');
